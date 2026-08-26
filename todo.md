@@ -167,3 +167,10 @@
 - [x] Handle 401 (missing/invalid key), 429 (rate limit), and timeout errors gracefully
 - [x] Add videoApiStatus procedure for health check
 - [x] All tests passing, 0 TypeScript errors
+
+## GitHub Export Request
+
+- [ ] Package the entire current workspace codebase for GitHub
+- [ ] Verify access to ironrootslegacygroup-ux/POST-YOUR-AI-POSTING-PARTNER
+- [ ] Push the packaged codebase directly to the repository's main branch
+- [ ] Verify the resulting remote main branch commit
