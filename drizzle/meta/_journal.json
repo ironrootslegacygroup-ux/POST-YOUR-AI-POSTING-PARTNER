@@ -1,0 +1,48 @@
+{
+  "version": "7",
+  "dialect": "mysql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "5",
+      "when": 1785102255419,
+      "tag": "0000_lumpy_thor",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "5",
+      "when": 1785102609526,
+      "tag": "0001_parched_invisible_woman",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "5",
+      "when": 1785102675474,
+      "tag": "0002_salty_kingpin",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "5",
+      "when": 1785107214933,
+      "tag": "0003_mature_sasquatch",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "5",
+      "when": 1785122516132,
+      "tag": "0004_nice_victor_mancha",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "5",
+      "when": 1785188822649,
+      "tag": "0005_charming_swordsman",
+      "breakpoints": true
+    }
+  ]
+}

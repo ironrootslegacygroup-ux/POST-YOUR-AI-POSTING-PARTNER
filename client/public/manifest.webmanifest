@@ -1,0 +1,24 @@
+{
+  "name": "Post — Your AI Posting Partner",
+  "short_name": "Post",
+  "description": "Post is your AI Posting Partner. Upload raw footage, generate viral-optimized scripts and captions with AI, review drafts, and auto-publish to every connected platform.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0D0D0F",
+  "theme_color": "#7C3AED",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/manus-storage/post-icon-192x192_2cc81e59.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/manus-storage/post-icon-512x512_a597eacd.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

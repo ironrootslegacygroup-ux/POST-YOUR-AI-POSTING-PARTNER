@@ -1,0 +1,113 @@
+ERROR DIAGNOSTIC REPORT — Post v1.18
+Generated: 2026-08-18T14:34 UTC
+
+═══════════════════════════════════════════════════════════════════════════════
+ISSUE #1: "Network error after 4 attempt(s) — check your connection"
+═══════════════════════════════════════════════════════════════════════════════
+
+EXACT ERROR (from browserConsole.log):
+  [VideoUpload] upload error: Error: Network error after 4 attempt(s) — check your connection
+  at xhr.onerror (VideoUpload.tsx:65:16)
+  at startUpload (VideoUpload.tsx:189:15)
+  at async handleFile (VideoUpload.tsx:155:5)
+
+NETWORK LOG (from networkRequests.log):
+  PUT https://vida-prod-gitrepo.s3.us-east-1.amazonaws.com/webdev-storage-v2/...videos/1/1787063621561_h7kq5tncmfq.mp4
+  Response: null
+  Duration: 758ms (attempt 1), 311ms (attempt 2)
+  Error: {"message":"Network error"}
+
+ROOT CAUSE:
+  The S3 presigned PUT upload is failing with a raw "Network error" (XHR onerror event).
+  This is NOT a missing API key or Python package issue.
+  This is a CORS / network restriction issue:
+    - The presigned URL is generated correctly (valid S3 URL with signature)
+    - The PUT request is sent but the browser receives no response (response: null)
+    - This happens on the PRODUCTION domain (ai-videopst-jjxu76hj.manus.space)
+    - The S3 bucket (vida-prod-gitrepo.s3.us-east-1.amazonaws.com) may not have
+      CORS configured to allow PUT from the production domain
+    - OR: the user's mobile network is blocking large PUT requests to S3
+    - OR: the file exceeds mobile browser memory limits for XHR upload
+
+  The retry logic fires 4 times with exponential backoff, then gives up.
+
+═══════════════════════════════════════════════════════════════════════════════
+ISSUE #2: "Unable to transform response from server" (tRPC mutation)
+═══════════════════════════════════════════════════════════════════════════════
+
+EXACT ERROR (from browserConsole.log):
+  [API Mutation Error] TRPCClientError: Unable to transform response from server
+  at TRPCClientError2.from (chunk-C4TAVME7.js:2030:12)
+
+ROOT CAUSE:
+  A tRPC mutation is returning data that SuperJSON cannot deserialize.
+  This typically means:
+    - The server returned a non-JSON response (HTML error page, 502 gateway)
+    - OR: The server returned a response with a type SuperJSON doesn't handle
+    - This was logged at 11:57 and 12:56 UTC — likely during video generation
+      or Shopify sync calls that timed out on the serverless deployment
+
+═══════════════════════════════════════════════════════════════════════════════
+ISSUE #3: Image to Video — "Select at least 3 photos to generate"
+═══════════════════════════════════════════════════════════════════════════════
+
+VISIBLE IN SCREENSHOT:
+  The "Generate AI Slideshow Video" button is disabled with text
+  "Select at least 3 photos to generate"
+
+ROOT CAUSE:
+  This is working as designed — the user hasn't selected any photos yet.
+  The camera roll picker fix (removing capture="environment") should now
+  open the native OS photo library when tapped. If it still opens the camera,
+  the browser may be caching the old service worker / HTML.
+
+═══════════════════════════════════════════════════════════════════════════════
+SUMMARY — What is ACTUALLY failing:
+═══════════════════════════════════════════════════════════════════════════════
+
+1. VIDEO UPLOAD (Upload & Generate page):
+   - Failing because: S3 presigned PUT returns "Network error" on mobile
+   - NOT a missing API key — the presigned URL is generated successfully
+   - NOT a missing Python package — this is JavaScript/browser-side
+   - LIKELY a CORS issue on the S3 bucket for the production domain,
+     OR a mobile network restriction blocking large binary PUTs
+
+2. VIDEO GENERATION (Shoppable Video page):
+   - The generateProductVideo procedure calls generateImage() which uses
+     BUILT_IN_FORGE_API_URL + BUILT_IN_FORGE_API_KEY
+   - These ARE configured (verified in env.ts and test suite)
+   - If generation times out (>30s on serverless), the response becomes
+     non-JSON and triggers "Unable to transform response from server"
+
+3. IMAGE TO VIDEO page:
+   - Camera roll picker fix deployed — capture attribute removed
+   - The page is waiting for user to select 3+ photos (working as designed)
+
+═══════════════════════════════════════════════════════════════════════════════
+WHAT I CANNOT FIX FROM HERE:
+═══════════════════════════════════════════════════════════════════════════════
+
+- S3 CORS configuration: The bucket (vida-prod-gitrepo) is managed by Manus
+  infrastructure. If CORS headers don't include the production domain for PUT
+  requests, uploads will always fail from the browser. This requires Manus
+  infra team to update the bucket CORS policy.
+
+- Mobile network restrictions: Some carriers/networks block large binary
+  uploads via XHR/fetch to third-party domains (S3). Nothing code-side can fix
+  this — it requires the user to try on WiFi or a different network.
+
+- Serverless timeout: If generateImage() takes >30s, the serverless function
+  may terminate the request. This would require Reserved hosting mode or
+  breaking the generation into smaller async jobs.
+
+═══════════════════════════════════════════════════════════════════════════════
+WHAT I CAN FIX:
+═══════════════════════════════════════════════════════════════════════════════
+
+1. Add a server-side proxy upload route (POST /api/upload) that accepts the
+   file and uploads to S3 server-side — bypassing CORS entirely
+2. Add explicit timeout handling on the generateProductVideo mutation
+3. Add a "retry on WiFi" user-facing message when mobile upload fails
+4. Switch to fetch() with streaming instead of XHR for better mobile compat
+
+END OF REPORT
