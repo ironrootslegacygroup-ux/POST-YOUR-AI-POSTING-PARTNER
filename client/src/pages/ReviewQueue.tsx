@@ -1,4 +1,7 @@
 import AppLayout from "@/components/AppLayout";
+import { StuckDraftActions } from "@/components/StuckDraftActions";
+import { FailedDraftCard, NotPostedBar, UploadProgressLine, draftMeta } from "@/components/DraftAlerts";
+import { VersionBadge, groupPairs } from "@/components/VersionBadge";
 import { trpc } from "@/lib/trpc";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -22,31 +25,44 @@ const STATUS_CONFIG: Record<string, { label: string; color: string; icon: React.
   approved: { label: "Approved", color: "text-chart-2", icon: CheckCircle2 },
   rejected: { label: "Rejected", color: "text-destructive", icon: XCircle },
   posted: { label: "Posted", color: "text-primary", icon: CheckCircle2 },
+  not_posted: { label: "Not posted", color: "text-amber-400", icon: XCircle },
   scheduled: { label: "Scheduled", color: "text-chart-5", icon: Clock },
+  failed: { label: "Processing Failed", color: "text-destructive", icon: XCircle },
 };
 
 export default function ReviewQueue() {
-  const { data: drafts, isLoading } = trpc.video.listDrafts.useQuery();
+  const { data: drafts, isLoading } = trpc.video.listDrafts.useQuery(undefined, {
+    refetchInterval: (q) => (q.state.data?.some((d) => d.status === "generating") ? 5000 : false),
+  });
 
-  const pending = drafts?.filter((d) => d.status === "pending_review") ?? [];
+  const failed = drafts?.filter((d) => d.status === "failed") ?? [];
+  const pending = drafts?.filter((d) => ["pending_review", "generating", "rejected"].includes(d.status)) ?? [];
   const approved = drafts?.filter((d) => d.status === "approved") ?? [];
   const all = drafts ?? [];
 
   const DraftCard = ({ draft }: { draft: (typeof all)[0] }) => {
-    const config = STATUS_CONFIG[draft.status] ?? STATUS_CONFIG.pending_review;
+    const notPosted = draft.status === "approved" && !!draftMeta(draft).notPosted;
+    const config = (notPosted ? STATUS_CONFIG.not_posted : STATUS_CONFIG[draft.status]) ?? STATUS_CONFIG.pending_review;
     const Icon = config.icon;
     return (
       <Link href={`/review/${draft.id}`}>
         <Card className="bg-card border-border hover:border-primary/30 transition-all cursor-pointer group">
           <CardContent className="p-4">
             <div className="flex items-start gap-3">
-              {draft.thumbnailUrl ? (
-                <img src={draft.thumbnailUrl} alt="thumbnail" className="w-16 h-10 rounded-lg object-cover shrink-0 bg-muted" />
-              ) : (
-                <div className="w-16 h-10 rounded-lg bg-muted flex items-center justify-center shrink-0">
-                  <Video className="w-5 h-5 text-muted-foreground/50" />
-                </div>
-              )}
+              {(() => {
+                const meta = typeof draft.generationMetadata === "string"
+                  ? (() => { try { return JSON.parse(draft.generationMetadata as string); } catch { return {}; } })()
+                  : (draft.generationMetadata ?? {});
+                const videoUrl = (meta as { videoUrl?: string }).videoUrl
+                  || (draft.thumbnailUrl && /\.mp4($|\?)/i.test(draft.thumbnailUrl) ? draft.thumbnailUrl : null);
+                return videoUrl ? (
+                  <video src={videoUrl} muted playsInline preload="metadata" className="w-16 h-10 rounded-lg object-cover shrink-0 bg-black" data-testid="review-video-thumb" />
+                ) : (
+                  <div className="w-16 h-10 rounded-lg bg-muted flex items-center justify-center shrink-0">
+                    <Video className="w-5 h-5 text-muted-foreground/50" />
+                  </div>
+                );
+              })()}
               <div className="flex-1 min-w-0">
                 <p className="text-sm font-medium truncate group-hover:text-primary transition-colors">
                   {draft.title ?? "Untitled Draft"}
@@ -54,7 +70,9 @@ export default function ReviewQueue() {
                 <p className="text-xs text-muted-foreground mt-0.5 line-clamp-1">
                   {draft.caption ?? draft.hookLine ?? "No caption yet"}
                 </p>
-                <div className="flex items-center gap-2 mt-2">
+                {draft.status === "generating" && <UploadProgressLine draftId={draft.id} />}
+                <div className="flex flex-wrap items-center gap-2 mt-2">
+                  <VersionBadge version={draft.platformVersion} testId={`draft-${draft.id}-version`} />
                   <Badge className={`text-[10px] px-1.5 py-0 ${config.color} bg-transparent border-current/30`}>
                     <Icon className="w-3 h-3 mr-1" />
                     {config.label}
@@ -72,11 +90,30 @@ export default function ReviewQueue() {
     );
   };
 
+  // The two platform versions of one edit render side by side; each keeps its own actions.
+  const Groups = ({ list }: { list: typeof all }) => (
+    <div className="space-y-3">{groupPairs(list).map((g) => (
+      <div key={g[0].id} data-testid={g.length > 1 ? `draft-pair-${g[0].id}` : undefined}
+        className={g.length > 1 ? "rounded-2xl border border-dashed border-primary/25 p-2 space-y-2" : ""}>
+        {g.length > 1 && <p className="text-[11px] text-muted-foreground px-1">Same edit · two versions — approve one or both</p>}
+        <div className={g.length > 1 ? "grid gap-2 sm:grid-cols-2" : ""}>
+          {g.map((d) => (
+            <div key={d.id} className="space-y-2">
+              {d.status === "failed" ? <FailedDraftCard draft={d} /> : <DraftCard draft={d} />}
+              {d.status === "rejected" && <div className="pl-2"><StuckDraftActions draftId={d.id} /></div>}
+              {(d.status === "approved" || d.status === "posted") && <NotPostedBar draft={d} />}
+            </div>
+          ))}
+        </div>
+      </div>
+    ))}</div>
+  );
+
   const EmptyState = ({ message }: { message: string }) => (
     <div className="text-center py-16">
       <ClipboardList className="w-12 h-12 text-muted-foreground/20 mx-auto mb-4" />
       <p className="text-muted-foreground text-sm">{message}</p>
-      <Link href="/upload">
+      <Link href="/create">
         <Button size="sm" className="mt-4 glow-violet">
           <Upload className="w-4 h-4 mr-2" />
           Generate New Draft
@@ -100,7 +137,7 @@ export default function ReviewQueue() {
                 {pending.length} pending
               </Badge>
             )}
-            <Link href="/upload">
+            <Link href="/create">
               <Button size="sm" className="glow-violet">
                 <Upload className="w-4 h-4 mr-2" />
                 New Draft
@@ -121,12 +158,18 @@ export default function ReviewQueue() {
           </TabsList>
 
           <TabsContent value="pending">
+            {failed.length > 0 && (
+              <div className="mb-6 space-y-2" data-testid="failed-section">
+                <p className="text-sm font-semibold text-destructive">Couldn't be finished ({failed.length})</p>
+                {failed.map((d) => <FailedDraftCard key={d.id} draft={d} />)}
+              </div>
+            )}
             {isLoading ? (
               <div className="space-y-3">{[1,2,3].map(i => <div key={i} className="h-20 bg-muted/50 rounded-xl animate-pulse" />)}</div>
             ) : pending.length === 0 ? (
-              <EmptyState message="No drafts pending review" />
+              failed.length ? null : <EmptyState message="No drafts pending review" />
             ) : (
-              <div className="space-y-3">{pending.map((d) => <DraftCard key={d.id} draft={d} />)}</div>
+              <Groups list={pending} />
             )}
           </TabsContent>
 
@@ -134,7 +177,7 @@ export default function ReviewQueue() {
             {approved.length === 0 ? (
               <EmptyState message="No approved drafts yet" />
             ) : (
-              <div className="space-y-3">{approved.map((d) => <DraftCard key={d.id} draft={d} />)}</div>
+              <Groups list={approved} />
             )}
           </TabsContent>
 
@@ -144,7 +187,7 @@ export default function ReviewQueue() {
             ) : all.length === 0 ? (
               <EmptyState message="No drafts yet" />
             ) : (
-              <div className="space-y-3">{all.map((d) => <DraftCard key={d.id} draft={d} />)}</div>
+              <Groups list={all} />
             )}
           </TabsContent>
         </Tabs>

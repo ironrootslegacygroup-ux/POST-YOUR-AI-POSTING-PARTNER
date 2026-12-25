@@ -1,510 +1,266 @@
-import { useState, useRef } from "react";
+import { useEffect, useState } from "react";
 import AppLayout from "@/components/AppLayout";
 import { trpc } from "@/lib/trpc";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
-import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
-import { useLocation, useParams } from "wouter";
+import { Link, useLocation, useParams, useSearch } from "wouter";
 import { toast } from "sonner";
-import {
-  CheckCircle2,
-  XCircle,
-  Edit3,
-  RefreshCw,
-  Send,
-  Calendar,
-  ArrowLeft,
-  Video,
-  Hash,
-  Zap,
-  Target,
-  Loader2,
-  Image,
-  Scissors,
-} from "lucide-react";
-import { AlertTriangle, ShieldAlert } from "lucide-react";
-import { Separator } from "@/components/ui/separator";
+import { CheckCircle2, Edit3, ArrowLeft, Video, Zap, Loader2, Image, Send, Download, Film, Save } from "lucide-react";
+import { HashtagText } from "@/components/HashtagText";
+import { StuckDraftActions } from "@/components/StuckDraftActions";
+import { FailedDraftCard, NotPostedBar } from "@/components/DraftAlerts";
+import { RejectButton } from "@/components/RejectFeedbackDialog";
+import { EditGradePanel, type Grade } from "@/components/EditGradePanel";
+import PersonalLayerWhy from "@/components/PersonalLayerWhy";
+import { useApprovePublish } from "@/hooks/useApprovePublish";
+import { warmVideo } from "@/lib/saveToPhone";
+import { formatHashtags } from "@shared/hashtags";
+import { VersionBadge, VERSION_LABEL } from "@/components/VersionBadge";
+import { VideoEditorPanel, type VideoEdit } from "@/components/video-editor/VideoEditorPanel";
+
+type Form = { hook: string; script: string; caption: string; hashtags: string };
+
+const parseMeta = (m: unknown): Record<string, unknown> => {
+  if (typeof m === "string") { try { return JSON.parse(m); } catch { return {}; } }
+  return (m as Record<string, unknown>) ?? {};
+};
 
 export default function DraftDetail() {
   const params = useParams<{ id: string }>();
   const draftId = parseInt(params.id ?? "0");
+  const search = useSearch();
   const [, navigate] = useLocation();
   const [editing, setEditing] = useState(false);
-  const [rejectOpen, setRejectOpen] = useState(false);
-  const [regenOpen, setRegenOpen] = useState(false);
-  const [scheduleOpen, setScheduleOpen] = useState(false);
-  const [rejectReason, setRejectReason] = useState("");
-  const [regenFeedback, setRegenFeedback] = useState("");
-  const [schedulePlatform, setSchedulePlatform] = useState("tiktok");
-  const [scheduleDate, setScheduleDate] = useState("");
-  const [editForm, setEditForm] = useState<Record<string, string>>({});
-  const [viralityWarning, setViralityWarning] = useState<{ riskPct: number; reasons: string[] } | null>(null);
-  const [consentOverride, setConsentOverride] = useState(false);
-  const originalDraftRef = useRef<Record<string, string>>({});
+  const [form, setForm] = useState<Form>({ hook: "", script: "", caption: "", hashtags: "" });
+  const [grade, setGrade] = useState<Grade | null>(null);
+  const [gradeMode, setGradeMode] = useState<"post" | "save">("post");
+  const [applying, setApplying] = useState(false);
+  const [videoEdit, setVideoEdit] = useState<VideoEdit | null>(null);
+  const utils = trpc.useUtils();
 
-  const { data: draft, isLoading, refetch } = trpc.video.getDraft.useQuery(
-    { id: draftId },
-    { enabled: draftId > 0 }
-  );
-  const { data: subData } = trpc.subscription.getMyTier.useQuery();
+  const { data: draft, isLoading, refetch } = trpc.video.getDraft.useQuery({ id: draftId }, {
+    enabled: draftId > 0,
+    refetchInterval: (q) => (q.state.data?.status === "generating" ? 4000 : false),
+  });
+  const meta = parseMeta(draft?.generationMetadata);
+  const videoUrl = (meta.videoUrl as string | undefined) || (draft?.thumbnailUrl && /\.mp4($|\?)/i.test(draft.thumbnailUrl) ? draft.thumbnailUrl : null);
+  useEffect(() => { if (videoUrl) warmVideo(videoUrl); }, [videoUrl]);
 
-  const approve = trpc.video.approveDraft.useMutation({
-    onSuccess: () => { toast.success("Draft approved!"); refetch(); },
-    onError: (err) => toast.error(err.message),
-  });
-  const reject = trpc.video.rejectDraft.useMutation({
-    onSuccess: () => {
-      toast.success("Draft rejected — opening AI consultation");
-      setRejectOpen(false);
-      refetch();
-      window.location.href = `/chat?context=rejected_draft&draftId=${draftId}&reason=${encodeURIComponent(rejectReason)}`;
-    },
-    onError: (err) => toast.error(err.message),
-  });
-  const editDraft = trpc.video.editDraft.useMutation({
-    onSuccess: () => {
-      toast.success("Draft updated");
-      setEditing(false);
-      setViralityWarning(null);
-      setConsentOverride(false);
-      refetch();
-    },
-    onError: (err) => toast.error(err.message),
-  });
-  const regen = trpc.video.regenerateDraft.useMutation({
-    onSuccess: (data) => {
-      toast.success("New draft generated!");
-      setRegenOpen(false);
-      navigate(`/review/${data.newDraftId}`);
-    },
-    onError: (err) => toast.error(err.message),
-  });
-  const postNow = trpc.video.postNow.useMutation({
-    onSuccess: () => { toast.success("Posted successfully!"); refetch(); },
-    onError: (err) => toast.error(err.message),
-  });
-  const schedule = trpc.scheduling.schedulePost.useMutation({
-    onSuccess: () => { toast.success("Post scheduled!"); setScheduleOpen(false); refetch(); },
-    onError: (err) => toast.error(err.message),
-  });
+  const { run: approvePublish, busy: publishing, needsTapUrl, tapSave, failureDialog } = useApprovePublish(() => { setEditing(false); setGrade(null); setVideoEdit(null); });
+  const gradeEdit = trpc.editor.gradeEdit.useMutation();
+  const enhance = trpc.editor.enhanceEdit.useMutation();
+  const applyEdit = trpc.editor.applyEdit.useMutation();
+  const startEdit = () => {
+    if (!draft) return;
+    setForm({ hook: draft.hookLine ?? "", script: draft.script ?? "", caption: draft.caption ?? "", hashtags: formatHashtags(draft.hashtags) });
+    setGrade(null);
+    setVideoEdit(null);
+    setEditing(true);
+  };
+  useEffect(() => { if (draft && /edit=1/.test(search) && !editing) startEdit(); }, [draft?.id, search]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Save the edit (re-rendering on-screen text if it changed), then approve -> save to phone -> post/schedule.
+  const commitAndPublish = async (f: Form, publish = true) => {
+    setApplying(true);
+    try {
+      const r = await applyEdit.mutateAsync({ draftId, ...f, ...(videoEdit ? { video: videoEdit } : {}) });
+      let url = videoUrl;
+      if (r.rerendering) {
+        for (let i = 0; i < 90; i++) {
+          await new Promise((res) => setTimeout(res, 4000));
+          const st = await utils.editor.getStatus.fetch({ draftId });
+          if (st.status === "failed") throw new Error(st.error ?? "Re-render failed");
+          if (st.ready) { url = st.clip?.url ?? url; break; }
+        }
+      }
+      setApplying(false);
+      if (!publish) { toast.success("Edit saved — your new cut is ready to review."); setEditing(false); setVideoEdit(null); return; }
+      await approvePublish(draftId, url);
+    } catch (e) {
+      setGrade(null);
+      toast.error(e instanceof Error ? e.message : "Couldn't apply your edit");
+    } finally { setApplying(false); refetch(); }
+  };
+
+  // Finished editing (Post or Save): score it. 80+ goes straight through; under 80 the user picks.
+  const onFinishEdit = async (mode: "post" | "save") => {
+    try {
+      const g = await gradeEdit.mutateAsync({ draftId, ...form });
+      setGradeMode(mode);
+      setGrade(g);
+      if (g.band === "top") await commitAndPublish(form, mode === "post");
+    } catch (e) { toast.error(e instanceof Error ? e.message : "Couldn't score your edit"); }
+  };
+
+  // "Optimize for me": POST rewrites the weak spots; the user reviews the result before posting/saving.
+  const onHelp = async () => {
+    try {
+      const out = await enhance.mutateAsync({ draftId, ...form });
+      const next = { hook: out.hook, script: out.script, caption: out.caption, hashtags: out.hashtags };
+      setForm(next);
+      setGrade({ score: out.score, band: out.band, message: out.message });
+      if (out.band === "top") { await commitAndPublish(next, gradeMode === "post"); return; }
+      toast.success(`POST optimized your edit — now ${out.score}. Review it, then ${gradeMode === "post" ? "Post" : "Save"}.`);
+    } catch (e) { toast.error(e instanceof Error ? e.message : "Couldn't optimize"); }
+  };
 
   if (isLoading) return <AppLayout><div className="p-6 flex items-center justify-center min-h-64"><Loader2 className="w-6 h-6 animate-spin text-primary" /></div></AppLayout>;
   if (!draft) return <AppLayout><div className="p-6 text-center text-muted-foreground">Draft not found</div></AppLayout>;
 
-  const canApprove = draft.status === "pending_review";
-  const canPost = draft.status === "approved";
-  // super_admin gets full scheduling access; getMyTier returns isSuperAdmin for owners
-  const canSchedule = draft.status === "approved" && (
-    subData?.tier === "pro" || subData?.tier === "top_tier" || subData?.isSuperAdmin === true
-  );
-  const isPosted = draft.status === "posted" || draft.status === "scheduled";
-
-  const startEdit = () => {
-    const form = {
-      title: draft.title ?? "",
-      script: draft.script ?? "",
-      caption: draft.caption ?? "",
-      hashtags: draft.hashtags ?? "",
-      hookLine: draft.hookLine ?? "",
-      callToAction: draft.callToAction ?? "",
-    };
-    setEditForm(form);
-    originalDraftRef.current = { ...form };
-    setViralityWarning(null);
-    setConsentOverride(false);
-    setEditing(true);
-  };
-
-  const saveEdit = () => {
-    // AI Virality Guardrail: analyze if edits degrade viral potential
-    const original = originalDraftRef.current;
-    const risks: string[] = [];
-    let riskScore = 0;
-
-    if (editForm.hookLine && original.hookLine) {
-      if (editForm.hookLine.length > original.hookLine.length * 1.5) {
-        risks.push("Hook line is significantly longer — shorter hooks perform 3x better in first 2 seconds");
-        riskScore += 25;
-      }
-      if (!editForm.hookLine.match(/[?!]/) && original.hookLine.match(/[?!]/)) {
-        risks.push("Removed emotional punctuation from hook — reduces pattern-interrupt effectiveness");
-        riskScore += 15;
-      }
-    }
-
-    if (editForm.hashtags && original.hashtags) {
-      const newCount = editForm.hashtags.split(/\s+/).filter((h: string) => h.startsWith("#")).length;
-      const oldCount = original.hashtags.split(/\s+/).filter((h: string) => h.startsWith("#")).length;
-      if (oldCount > 0 && newCount < oldCount * 0.5) {
-        risks.push(`Hashtag count reduced from ${oldCount} to ${newCount} — reduces discoverability`);
-        riskScore += 20;
-      }
-    }
-
-    if (editForm.callToAction && original.callToAction) {
-      const ctaWords = ["now", "today", "free", "limited", "exclusive", "save", "get", "buy", "shop", "click"];
-      const origStrength = ctaWords.filter(w => original.callToAction.toLowerCase().includes(w)).length;
-      const newStrength = ctaWords.filter(w => editForm.callToAction.toLowerCase().includes(w)).length;
-      if (newStrength < origStrength) {
-        risks.push("CTA urgency reduced — weaker CTAs see 40-60% lower click-through rates");
-        riskScore += 20;
-      }
-    }
-
-    if (editForm.script && original.script && editForm.script.length < original.script.length * 0.4) {
-      risks.push("Script shortened by >60% — may lose value delivery that drives watch-time");
-      riskScore += 15;
-    }
-
-    if (riskScore > 0 && !consentOverride) {
-      setViralityWarning({ riskPct: Math.min(riskScore, 95), reasons: risks });
-      return;
-    }
-
-    editDraft.mutate({ id: draftId, ...editForm });
-  };
-
-  const handleOverrideAndSave = () => {
-    setConsentOverride(true);
-    console.log(`[Virality Guardrail] User override consent at ${new Date().toISOString()} for draft ${draftId}. Risk: ${viralityWarning?.riskPct}%`);
-    editDraft.mutate({ id: draftId, ...editForm });
-  };
+  const pending = draft.status === "pending_review";
+  const approved = draft.status === "approved";
+  const generating = draft.status === "generating";
+  const busy = publishing || applying || gradeEdit.isPending || enhance.isPending;
 
   return (
     <AppLayout>
-      <div className="p-6 max-w-4xl mx-auto">
-        {/* Header */}
-        <div className="flex items-center gap-3 mb-6">
-          <Button variant="ghost" size="sm" onClick={() => navigate("/review")} className="text-muted-foreground">
-            <ArrowLeft className="w-4 h-4 mr-2" />
-            Back to Queue
-          </Button>
-        </div>
+      <div className="p-4 sm:p-6 max-w-4xl mx-auto pb-28">
+        <Button variant="ghost" size="sm" onClick={() => navigate("/review")} className="text-muted-foreground mb-4" data-testid="back-to-queue-btn">
+          <ArrowLeft className="w-4 h-4 mr-2" />Back to Queue
+        </Button>
 
-        <div className="flex items-start justify-between gap-4 mb-6">
-          <div className="flex-1 min-w-0">
+        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 mb-6">
+          <div className="min-w-0">
             <h1 className="font-heading text-xl font-bold truncate">{draft.title ?? "Untitled Draft"}</h1>
-            <div className="flex items-center gap-2 mt-2">
-              <Badge className={`text-xs ${
-                draft.status === "pending_review" ? "bg-chart-3/10 text-chart-3 border-chart-3/30" :
-                draft.status === "approved" ? "bg-chart-2/10 text-chart-2 border-chart-2/30" :
-                draft.status === "posted" ? "bg-primary/10 text-primary border-primary/30" :
-                "bg-muted text-muted-foreground"
-              }`}>
-                {draft.status.replace("_", " ")}
-              </Badge>
-              <span className="text-xs text-muted-foreground">{new Date(draft.createdAt).toLocaleDateString()}</span>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <Badge className="text-xs bg-muted text-muted-foreground" data-testid="draft-status">{generating ? "editing…" : draft.status === "approved" && meta.notPosted ? "Not posted" : draft.status.replace("_", " ")}</Badge>
+              <VersionBadge version={draft.platformVersion} testId="draft-version-badge" />
+              {draft.pairDraftId && draft.platformVersion && (
+                <Link href={`/review/${draft.pairDraftId}`} className="text-xs text-primary hover:underline" data-testid="draft-pair-link">
+                  See the {VERSION_LABEL[draft.platformVersion === "tiktok" ? "reels" : "tiktok"]} →
+                </Link>
+              )}
             </div>
+            {(() => {
+              const ec = (meta.editChoices ?? {}) as { ctaPlacement?: string; ctaDecision?: { mode?: string } };
+              if (!ec.ctaPlacement) return null;
+              const where = { open: "at the opening", mid: "mid-video", end: "at the end" }[ec.ctaPlacement] ?? ec.ctaPlacement;
+              return <p className="text-xs text-muted-foreground mt-1.5" data-testid="draft-cta-placement">CTA placed {where}{ec.ctaDecision?.mode === "exploit" ? " — your best-performing spot" : " — POST is testing what works best for you"}</p>;
+            })()}
           </div>
-
-          {/* Action buttons */}
-          <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
-            {canApprove && (
-              <>
-                <Button variant="outline" size="sm" onClick={() => setRejectOpen(true)} className="border-destructive/30 text-destructive hover:bg-destructive/10">
-                  <XCircle className="w-4 h-4 mr-1.5" />
-                  Reject
-                </Button>
-                <Button size="sm" onClick={() => approve.mutate({ id: draftId })} disabled={approve.isPending} className="bg-chart-2 hover:bg-chart-2/90 text-white">
-                  {approve.isPending ? <Loader2 className="w-4 h-4 animate-spin" /> : <><CheckCircle2 className="w-4 h-4 mr-1.5" />Approve</>}
-                </Button>
-              </>
-            )}
-            {canPost && (
-              <>
-                {canSchedule && (
-                  <Button variant="outline" size="sm" onClick={() => setScheduleOpen(true)}>
-                    <Calendar className="w-4 h-4 mr-1.5" />
-                    Schedule
-                  </Button>
-                )}
-                <Button size="sm" onClick={() => postNow.mutate({ draftId, platforms: (draft.targetPlatforms as string[] | null) ?? ["tiktok"] })} disabled={postNow.isPending} className="glow-violet">
-                  {postNow.isPending ? <Loader2 className="w-4 h-4 animate-spin" /> : <><Send className="w-4 h-4 mr-1.5" />Post Now</>}
-                </Button>
-              </>
-            )}
-            {!isPosted && (
-              <>
-                <Button variant="outline" size="sm" onClick={startEdit}>
-                  <Edit3 className="w-4 h-4 mr-1.5" />
-                  Edit
-                </Button>
-                <Button variant="outline" size="sm" onClick={() => setRegenOpen(true)}>
-                  <RefreshCw className="w-4 h-4 mr-1.5" />
-                  Regenerate
-                </Button>
-              </>
-            )}
-          </div>
+          {!editing && (pending || approved) && (
+            <div className="flex items-center gap-2 flex-wrap" data-testid="draft-actions">
+              {pending && <RejectButton draftId={draftId} testId="draft-reject-btn" onQueued={() => navigate("/review")} />}
+              <Button variant="outline" size="sm" onClick={startEdit} data-testid="draft-edit-btn"><Edit3 className="w-4 h-4 mr-1.5" />Edit</Button>
+              <Button size="sm" onClick={() => approvePublish(draftId, videoUrl)} disabled={publishing || !videoUrl} className="bg-chart-2 hover:bg-chart-2/90 text-white" data-testid="draft-approve-btn">
+                {publishing ? <Loader2 className="w-4 h-4 animate-spin" /> : <><CheckCircle2 className="w-4 h-4 mr-1.5" />{approved ? "Save & Post" : "Approve"}</>}
+              </Button>
+            </div>
+          )}
         </div>
+
+        {draft.status === "failed" && <div className="mb-4"><FailedDraftCard draft={draft} /></div>}
+        {(draft.status === "approved" || draft.status === "posted") && <div className="mb-4"><NotPostedBar draft={draft} /></div>}
+        {draft.status === "rejected" && !editing && (
+          <div className="mb-4 rounded-xl border border-border bg-card p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3" data-testid="stuck-panel">
+            <p className="text-sm text-muted-foreground">You rejected this one. Pick what's next:</p>
+            <StuckDraftActions draftId={draftId} onQueued={() => refetch()} />
+          </div>
+        )}
+
+        {needsTapUrl && (
+          <Button onClick={tapSave} className="w-full mb-4 glow-violet" data-testid="save-to-photos-btn"><Download className="w-4 h-4 mr-2" />Save video to Photos</Button>
+        )}
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          {/* Main content */}
           <div className="lg:col-span-2 space-y-5">
-            {/* Hook line */}
             <Card className="bg-card border-border">
-              <CardHeader className="pb-2">
-                <CardTitle className="text-sm font-medium flex items-center gap-2 text-chart-3">
-                  <Zap className="w-4 h-4" />
-                  Hook Line
-                </CardTitle>
-              </CardHeader>
+              <CardHeader className="pb-2"><CardTitle className="text-sm font-medium flex items-center gap-2 text-chart-3"><Zap className="w-4 h-4" />Hook</CardTitle></CardHeader>
               <CardContent>
-                {editing ? (
-                  <Textarea value={editForm.hookLine} onChange={(e) => setEditForm(f => ({ ...f, hookLine: e.target.value }))} className="bg-input border-border resize-none" rows={2} />
-                ) : (
-                  <p className="text-sm font-medium text-chart-3 italic">"{draft.hookLine}"</p>
-                )}
+                {editing ? <Textarea value={form.hook} onChange={(e) => setForm((f) => ({ ...f, hook: e.target.value }))} rows={2} className="bg-input resize-none" data-testid="edit-hook-input" />
+                  : <p className="text-sm font-medium text-chart-3" data-testid="draft-hook">{draft.hookLine}</p>}
               </CardContent>
             </Card>
 
-            {/* Script */}
             <Card className="bg-card border-border">
               <CardHeader className="pb-2">
-                <CardTitle className="text-sm font-medium flex items-center gap-2">
-                  <Video className="w-4 h-4 text-primary" />
-                  Script
-                </CardTitle>
+                <CardTitle className="text-sm font-medium flex items-center gap-2"><Video className="w-4 h-4 text-primary" />Script</CardTitle>
+                <p className="text-xs text-muted-foreground">Short on-screen text, one line per cut.</p>
               </CardHeader>
               <CardContent>
-                {editing ? (
-                  <Textarea value={editForm.script} onChange={(e) => setEditForm(f => ({ ...f, script: e.target.value }))} className="bg-input border-border resize-none font-mono text-xs" rows={10} />
-                ) : (
-                  <pre className="text-sm whitespace-pre-wrap font-sans leading-relaxed text-foreground">{draft.script}</pre>
-                )}
+                {editing ? <Textarea value={form.script} onChange={(e) => setForm((f) => ({ ...f, script: e.target.value }))} rows={6} className="bg-input resize-none text-sm" data-testid="edit-script-input" />
+                  : (
+                    <ul className="space-y-1.5" data-testid="draft-script">
+                      {(draft.script ?? "").split("\n").filter(Boolean).map((l, i) => (
+                        <li key={i} className="text-sm flex gap-2"><span className="text-muted-foreground tabular-nums">{i + 1}</span>{l}</li>
+                      ))}
+                    </ul>
+                  )}
               </CardContent>
             </Card>
 
-            {/* Caption */}
+            {editing && (
+              <Card className="bg-card border-border" data-testid="video-edit-card">
+                <CardHeader className="pb-2">
+                  <CardTitle className="text-sm font-medium flex items-center gap-2"><Film className="w-4 h-4 text-primary" />Video</CardTitle>
+                  <p className="text-xs text-muted-foreground">Fonts, colors, text position, trims and shot order. POST renders exactly what you set.</p>
+                </CardHeader>
+                <CardContent>
+                  <VideoEditorPanel draftId={draftId} hook={form.hook} firstLine={form.script.split("\n").find((l) => l.trim()) ?? ""} onChange={setVideoEdit} />
+                  {videoEdit && <p className="mt-3 text-xs text-primary" data-testid="video-edit-dirty">Video changes will be rendered when you save or post.</p>}
+                </CardContent>
+              </Card>
+            )}
+
             <Card className="bg-card border-border">
               <CardHeader className="pb-2">
-                <CardTitle className="text-sm font-medium flex items-center gap-2">
-                  <Edit3 className="w-4 h-4 text-primary" />
-                  Caption
-                </CardTitle>
+                <CardTitle className="text-sm font-medium flex items-center gap-2"><Edit3 className="w-4 h-4 text-primary" />Caption</CardTitle>
+                <p className="text-xs text-muted-foreground">The post description, with hashtags.</p>
               </CardHeader>
-              <CardContent>
+              <CardContent className="space-y-3">
                 {editing ? (
-                  <Textarea value={editForm.caption} onChange={(e) => setEditForm(f => ({ ...f, caption: e.target.value }))} className="bg-input border-border resize-none" rows={4} />
+                  <>
+                    <Textarea value={form.caption} onChange={(e) => setForm((f) => ({ ...f, caption: e.target.value }))} rows={5} className="bg-input resize-none" data-testid="edit-caption-input" />
+                    <Textarea value={form.hashtags} onChange={(e) => setForm((f) => ({ ...f, hashtags: e.target.value }))} rows={2} className="bg-input resize-none text-xs" data-testid="edit-hashtags-input" />
+                  </>
                 ) : (
-                  <p className="text-sm leading-relaxed">{draft.caption}</p>
+                  <>
+                    <p className="text-sm leading-relaxed whitespace-pre-wrap" data-testid="draft-caption">{draft.caption}</p>
+                    <HashtagText value={draft.hashtags} caption={draft.caption} testId="draft-hashtags" />
+                  </>
                 )}
               </CardContent>
             </Card>
 
             {editing && (
-              <div className="flex gap-3">
-                {viralityWarning ? (
-                  <Card className="w-full border-chart-3/50 bg-chart-3/5">
-                    <CardContent className="p-4">
-                      <div className="flex items-start gap-3">
-                        <ShieldAlert className="w-5 h-5 text-chart-3 shrink-0 mt-0.5" />
-                        <div className="flex-1">
-                          <p className="text-sm font-semibold text-chart-3 flex items-center gap-2">
-                            AI Virality Guardrail
-                            <Badge className="bg-chart-3/20 text-chart-3 border-chart-3/30 text-xs">
-                              {viralityWarning.riskPct}% Risk
-                            </Badge>
-                          </p>
-                          <p className="text-xs text-muted-foreground mt-1 mb-2">
-                            Your edits may degrade viral potential:
-                          </p>
-                          <ul className="space-y-1.5 mb-3">
-                            {viralityWarning.reasons.map((reason, i) => (
-                              <li key={i} className="text-xs text-foreground flex items-start gap-2">
-                                <AlertTriangle className="w-3 h-3 text-chart-3 shrink-0 mt-0.5" />
-                                {reason}
-                              </li>
-                            ))}
-                          </ul>
-                          <Separator className="my-3" />
-                          <div className="flex gap-2">
-                            <Button size="sm" variant="outline" className="border-chart-3/40 text-chart-3" onClick={() => setViralityWarning(null)}>
-                              Go Back & Fix
-                            </Button>
-                            <Button size="sm" variant="destructive" onClick={handleOverrideAndSave} disabled={editDraft.isPending}>
-                              <ShieldAlert className="w-3.5 h-3.5 mr-1.5" />
-                              {editDraft.isPending ? "Saving..." : "Override & Save Anyway"}
-                            </Button>
-                          </div>
-                          <p className="text-xs text-muted-foreground/60 mt-2 italic">
-                            By overriding, you acknowledge the {viralityWarning.riskPct}% estimated risk of reduced performance.
-                          </p>
-                        </div>
-                      </div>
-                    </CardContent>
-                  </Card>
-                ) : (
-                  <Button onClick={saveEdit} disabled={editDraft.isPending} className="glow-violet">
-                    {editDraft.isPending ? "Saving..." : "Save Changes"}
+              <div className="space-y-3">
+                <PersonalLayerWhy personal={(meta as any).personalLayer} />{grade && <EditGradePanel grade={grade} busy={busy} mode={gradeMode} onGo={() => commitAndPublish(form, gradeMode === "post")} onHelp={onHelp} />}
+                {applying && <p className="text-xs text-muted-foreground flex items-center gap-1.5" data-testid="applying-edit"><Loader2 className="w-3.5 h-3.5 animate-spin" />Applying your edit to the video…</p>}
+                <div className="flex gap-3">
+                  <Button onClick={() => onFinishEdit("post")} disabled={busy} className="glow-violet" data-testid="edit-post-btn">
+                    {gradeEdit.isPending && gradeMode === "post" ? <Loader2 className="w-4 h-4 mr-1.5 animate-spin" /> : <Send className="w-4 h-4 mr-1.5" />}Post
                   </Button>
-                )}
-                <Button variant="outline" onClick={() => { setEditing(false); setViralityWarning(null); }}>Cancel</Button>
+                  <Button variant="secondary" onClick={() => onFinishEdit("save")} disabled={busy} data-testid="edit-save-btn">
+                    {applying || (gradeEdit.isPending && gradeMode === "save") ? <Loader2 className="w-4 h-4 mr-1.5 animate-spin" /> : <Save className="w-4 h-4 mr-1.5" />}Save edit
+                  </Button>
+                  <Button variant="outline" onClick={() => { setEditing(false); setGrade(null); setVideoEdit(null); }} disabled={busy} data-testid="edit-cancel-btn">Cancel</Button>
+                </div>
               </div>
             )}
           </div>
 
-          {/* Sidebar */}
           <div className="space-y-5">
-            {/* Thumbnail */}
             <Card className="bg-card border-border">
-              <CardHeader className="pb-2">
-                <CardTitle className="text-sm font-medium flex items-center gap-2">
-                  <Image className="w-4 h-4 text-primary" />
-                  AI Thumbnail
-                </CardTitle>
-              </CardHeader>
+              <CardHeader className="pb-2"><CardTitle className="text-sm font-medium flex items-center gap-2"><Image className="w-4 h-4 text-primary" />Rendered Video</CardTitle></CardHeader>
               <CardContent>
-                {draft.thumbnailUrl ? (
-                  <img src={draft.thumbnailUrl} alt="thumbnail" className="w-full rounded-lg object-cover aspect-video bg-muted" />
-                ) : (
-                  <div className="w-full aspect-video bg-muted rounded-lg flex items-center justify-center">
-                    <Image className="w-8 h-8 text-muted-foreground/30" />
+                {generating ? (
+                  <div className="w-full aspect-[9/16] max-h-[60vh] bg-muted rounded-lg flex flex-col items-center justify-center gap-2 text-xs text-muted-foreground" data-testid="draft-video-generating">
+                    <Loader2 className="w-6 h-6 animate-spin text-primary" />POST is editing…
                   </div>
-                )}
-              </CardContent>
-            </Card>
-
-            {/* Hashtags */}
-            <Card className="bg-card border-border">
-              <CardHeader className="pb-2">
-                <CardTitle className="text-sm font-medium flex items-center gap-2">
-                  <Hash className="w-4 h-4 text-primary" />
-                  Hashtags
-                </CardTitle>
-              </CardHeader>
-              <CardContent>
-                {editing ? (
-                  <Textarea value={editForm.hashtags} onChange={(e) => setEditForm(f => ({ ...f, hashtags: e.target.value }))} className="bg-input border-border resize-none text-xs" rows={3} />
+                ) : videoUrl ? (
+                  <video key={videoUrl} src={videoUrl} controls controlsList="nodownload" playsInline className="w-full rounded-lg bg-black aspect-[9/16] max-h-[60vh]" data-testid="draft-video" />
                 ) : (
-                  <p className="text-xs text-primary leading-relaxed">{draft.hashtags}</p>
+                  <div className="w-full aspect-video bg-muted rounded-lg flex items-center justify-center"><Image className="w-8 h-8 text-muted-foreground/30" /></div>
                 )}
               </CardContent>
             </Card>
-
-            {/* CTA */}
-            <Card className="bg-card border-border">
-              <CardHeader className="pb-2">
-                <CardTitle className="text-sm font-medium flex items-center gap-2">
-                  <Target className="w-4 h-4 text-primary" />
-                  Call to Action
-                </CardTitle>
-              </CardHeader>
-              <CardContent>
-                {editing ? (
-                  <Input value={editForm.callToAction} onChange={(e) => setEditForm(f => ({ ...f, callToAction: e.target.value }))} className="bg-input border-border text-sm" />
-                ) : (
-                  <p className="text-sm">{draft.callToAction}</p>
-                )}
-              </CardContent>
-            </Card>
-
-            {/* Target platforms */}
-            {draft.targetPlatforms && (
-              <Card className="bg-card border-border">
-                <CardHeader className="pb-2">
-                  <CardTitle className="text-sm font-medium">Target Platforms</CardTitle>
-                </CardHeader>
-                <CardContent>
-                  <div className="flex flex-wrap gap-1.5">
-                    {(draft.targetPlatforms as string[]).map((p) => (
-                      <Badge key={p} className="text-xs bg-muted text-muted-foreground border-border">{p}</Badge>
-                    ))}
-                  </div>
-                </CardContent>
-              </Card>
-            )}
           </div>
         </div>
       </div>
 
-      {/* Reject dialog */}
-      <Dialog open={rejectOpen} onOpenChange={setRejectOpen}>
-        <DialogContent className="bg-card border-border">
-          <DialogHeader><DialogTitle className="font-heading">Reject Draft</DialogTitle></DialogHeader>
-          <div className="space-y-3">
-            <Textarea
-              placeholder="Reason for rejection (optional)..."
-              value={rejectReason}
-              onChange={(e) => setRejectReason(e.target.value)}
-              className="bg-input border-border resize-none"
-              rows={3}
-            />
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setRejectOpen(false)}>Cancel</Button>
-            <Button variant="destructive" onClick={() => reject.mutate({ id: draftId, reason: rejectReason })} disabled={reject.isPending}>
-              {reject.isPending ? "Rejecting..." : "Reject Draft"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* Regenerate dialog */}
-      <Dialog open={regenOpen} onOpenChange={setRegenOpen}>
-        <DialogContent className="bg-card border-border">
-          <DialogHeader><DialogTitle className="font-heading">Regenerate with Feedback</DialogTitle></DialogHeader>
-          <div className="space-y-3">
-            <p className="text-sm text-muted-foreground">Tell the AI what to change or improve:</p>
-            <Textarea
-              placeholder="e.g. Make the hook more aggressive, focus on the money angle, use shorter sentences, add more urgency..."
-              value={regenFeedback}
-              onChange={(e) => setRegenFeedback(e.target.value)}
-              className="bg-input border-border resize-none"
-              rows={4}
-            />
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setRegenOpen(false)}>Cancel</Button>
-            <Button onClick={() => regen.mutate({ originalDraftId: draftId, feedback: regenFeedback })} disabled={regen.isPending || !regenFeedback.trim()} className="glow-violet">
-              {regen.isPending ? <><Loader2 className="w-4 h-4 mr-2 animate-spin" />Generating...</> : <><RefreshCw className="w-4 h-4 mr-2" />Regenerate</>}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* Schedule dialog */}
-      <Dialog open={scheduleOpen} onOpenChange={setScheduleOpen}>
-        <DialogContent className="bg-card border-border">
-          <DialogHeader><DialogTitle className="font-heading">Schedule Post</DialogTitle></DialogHeader>
-          <div className="space-y-4">
-            <div>
-              <label className="text-xs text-muted-foreground mb-1.5 block">Platform</label>
-              <select
-                value={schedulePlatform}
-                onChange={(e) => setSchedulePlatform(e.target.value)}
-                className="w-full bg-input border border-border rounded-lg px-3 py-2 text-sm text-foreground"
-              >
-                {["tiktok", "instagram", "youtube", "facebook", "twitter", "linkedin"].map((p) => (
-                  <option key={p} value={p}>{p}</option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="text-xs text-muted-foreground mb-1.5 block">Schedule Date & Time</label>
-              <Input
-                type="datetime-local"
-                value={scheduleDate}
-                onChange={(e) => setScheduleDate(e.target.value)}
-                className="bg-input border-border"
-              />
-            </div>
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setScheduleOpen(false)}>Cancel</Button>
-            <Button
-              onClick={() => schedule.mutate({ draftId, platform: schedulePlatform as "tiktok", scheduledAt: new Date(scheduleDate).getTime() })}
-              disabled={schedule.isPending || !scheduleDate}
-              className="glow-violet"
-            >
-              {schedule.isPending ? "Scheduling..." : <><Calendar className="w-4 h-4 mr-2" />Schedule Post</>}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {failureDialog}
     </AppLayout>
   );
 }

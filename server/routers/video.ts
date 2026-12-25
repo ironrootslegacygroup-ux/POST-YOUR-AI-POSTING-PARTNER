@@ -1,4 +1,10 @@
+import { assertBrandRouting, assertFacebookPageBrand, assertInstagramBrand, classifyDraftBrand, connectionMatchesBrand } from "../brandRouting";
+import { compileShoppableSlideshow } from "../shoppableCompile";
+import { requireFeature, consumeEdit } from "../billing";
 import { TRPCError } from "@trpc/server";
+import { formatHashtags } from "@shared/hashtags";
+import { recordPostedClip } from "../performance";
+import { deleteVideoDraft } from "../db";
 import { buildViralityContext } from "../virality";
 import { z } from "zod";
 import {
@@ -19,10 +25,223 @@ import { invokeLLM } from "../_core/llm";
 import { generateImage } from "../_core/imageGeneration";
 import { storagePut, storageDelete, storagePresignPut } from "../storage";
 import { storagePresignMultipart, storageCompleteMultipart, storageAbortMultipart, storageGetSignedUrl } from "../storage";
-import { withPlatformRetry, withStorageRetry } from "../retry";
+import { withStorageRetry } from "../retry";
+import { notifyUser, friendlyPublishError } from "../notify";
 import { buildMatrixOptimizedPrompt, recordGenerationResult, selectOptimalHookArchetype } from "../viralityCoreMatrix";
 import { liveTrendScanAndPurge } from "../viralityCoreMatrix";
-import { getBrandProfile, getSocialConnectionByPlatform } from "../db";
+import { getBrandProfile, getSocialConnectionByPlatform, getSocialConnections, getSocialConnectionById } from "../db";
+
+
+type PublishUser = Parameters<typeof isSuperAdmin>[0];
+
+/** Publish an approved draft to the given accounts (shared by Post Now, auto-publish on approve, and scheduled posts). */
+export type PublishFailure = { platform: string; connectionId?: number; reason: string };
+
+export async function publishDraft(user: PublishUser, input: { draftId: number; platforms?: string[]; connectionIds?: number[]; retry?: boolean }) {
+  input = { platforms: [], ...input };
+  await requireFeature(user as import("../../drizzle/schema").User, "autopost");
+  const draft = await getVideoDraft(input.draftId, user.id);
+  if (!draft) throw new TRPCError({ code: "NOT_FOUND", message: "Draft not found" });
+  // Retrying the platforms that failed is allowed even after others posted.
+  if (draft.status !== "approved" && !(input.retry && draft.status === "posted")) {
+    throw new TRPCError({ code: "BAD_REQUEST", message: "Draft must be approved before posting" });
+  }
+  // Zero-storage pipeline:
+  // 1. Push to each connected platform with exponential backoff retry
+  // 2. Mark draft as posted
+  // 3. Purge raw video bytes from S3 immediately after successful post
+  const postedPlatforms: string[] = [];
+  const failedPlatforms: string[] = [];
+  const failures: PublishFailure[] = [];
+  const targets: { platform: string; connId?: number }[] = [];
+  for (const id of input.connectionIds ?? []) {
+    const c = await getSocialConnectionById(user.id, id);
+    if (c) targets.push({ platform: c.platform, connId: c.id });
+  }
+  if (targets.length === 0) for (const p of input.platforms ?? []) targets.push({ platform: p });
+  const draftMeta = (() => {
+    const m = draft.generationMetadata as unknown;
+    if (typeof m === "string") { try { return JSON.parse(m) as Record<string, unknown>; } catch { return {}; } }
+    return (m as Record<string, unknown>) ?? {};
+  })();
+  const brandRoute = classifyDraftBrand(draft); const allConns = await getSocialConnections(user.id); for (const t of targets) { if (COMING_SOON_PLATFORMS.has(t.platform)) continue; const c = t.connId ? await getSocialConnectionById(user.id, t.connId) : allConns.find(x => x.platform === t.platform && x.isActive && connectionMatchesBrand(brandRoute, x)); if (!c) throw new Error("Brand routing blocked: no allowed " + brandRoute + " connection for " + t.platform + "."); assertBrandRouting(draft, [c]); } for (const { platform, connId } of targets) {
+    if (COMING_SOON_PLATFORMS.has(platform)) continue; // disabled — no dev keys yet
+    let externalPostId: string | undefined;
+    let usedConnId: number | undefined;
+    try {
+      // One attempt per platform — a failure goes straight to the user (Retry / Save to queue), never a silent retry.
+      await (async () => {
+        const conn = connId ? await getSocialConnectionById(user.id, connId) : allConns.find(c => c.platform === platform && c.isActive && connectionMatchesBrand(brandRoute, c)); if (conn) assertBrandRouting(draft, [conn]);
+        usedConnId = conn?.id;
+        if (!conn?.accessToken) {
+          throw new TRPCError({
+            code: "PRECONDITION_FAILED",
+            message: `${platform} is not connected. Go to Social Connections to authorize your account.`,
+          });
+        }
+        // Get video URL from the ingestion record (video_drafts has no videoUrl column)
+        const ingestionForUrl = await getVideoIngestion(draft.ingestionId ?? 0, user.id).catch(() => null);
+        // Edited viral clips live on the draft; legacy drafts on the ingestion.
+        const videoUrl = (draftMeta.videoUrl as string | undefined) ?? ingestionForUrl?.fileUrl ?? undefined;
+        if (!videoUrl) throw new TRPCError({ code: "BAD_REQUEST", message: "This draft has no rendered video to post." });
+        const caption = `${draft.caption ?? ""}\n\n${formatHashtags(draft.hashtags)}`.trim();
+
+        if (platform === "tiktok") {
+          // TikTok Content Posting API v2
+          const initRes = await fetch("https://open.tiktokapis.com/v2/post/publish/inbox/video/init/", {
+            method: "POST",
+            headers: { Authorization: `Bearer ${conn.accessToken}`, "Content-Type": "application/json; charset=UTF-8" },
+            body: JSON.stringify({ post_info: { title: draft.title ?? caption, privacy_level: "SELF_ONLY", disable_duet: false, disable_comment: false, disable_stitch: false, video_cover_timestamp_ms: 1000 }, source_info: { source: "PULL_FROM_URL", video_url: videoUrl } }),
+          });
+          if (!initRes.ok) throw new Error(`TikTok API error ${initRes.status}: ${await initRes.text()}`);
+          externalPostId = ((await initRes.json().catch(() => ({}))) as { data?: { publish_id?: string } }).data?.publish_id;
+        } else if (platform === "instagram" || platform === "facebook") {
+          // Meta Graph API. The stored `accountHandle` is a @username, NOT a
+          // valid Graph node id — using it caused the 400. Resolve the real
+          // numeric ids (and the Page access token, which is what Meta
+          // requires for publishing) from the stored user token at post time.
+          const userToken = conn.accessToken;
+          const pagesRes = await fetch(
+            `https://graph.facebook.com/v19.0/me/accounts?fields=id,name,access_token&access_token=${encodeURIComponent(userToken)}`,
+          );
+          const pagesData = (await pagesRes.json()) as {
+            data?: { id: string; name: string; access_token: string }[];
+            error?: { message: string };
+          };
+          const page = conn.pageId ? pagesData.data?.find(p => p.id === conn.pageId) : pagesData.data?.find(p => { try { assertFacebookPageBrand(brandRoute, p); return true; } catch { return false; } });
+          if (page) assertFacebookPageBrand(brandRoute, page); if (!pagesRes.ok || !page) {
+            throw new Error(
+              `Meta: no Facebook Page available for this account${pagesData.error ? ` (${pagesData.error.message})` : ""}. A Page is required to publish.`,
+            );
+          }
+          const pageToken = page.access_token; // publishing uses the PAGE token
+
+          if (platform === "instagram") {
+            // Resolve the numeric IG Business account id linked to the Page.
+            const igRes = await fetch(
+              `https://graph.facebook.com/v19.0/${page.id}?fields=instagram_business_account{id,username}&access_token=${encodeURIComponent(pageToken)}`,
+            );
+            const igData = (await igRes.json()) as {
+              instagram_business_account?: { id: string; username?: string };
+              error?: { message: string };
+            };
+            assertInstagramBrand(brandRoute, igData.instagram_business_account?.username); const igBusinessId = (platform === "instagram" && conn.externalId) || igData.instagram_business_account?.id;
+            if (!igBusinessId) {
+              throw new Error(
+                `Meta: no Instagram Business account linked to Page "${page.name}". Link an IG Business/Creator account in Meta settings.`,
+              );
+            }
+            // 1) create media container on the numeric IG account id
+            const containerRes = await fetch(`https://graph.facebook.com/v19.0/${igBusinessId}/media`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ video_url: videoUrl, caption, media_type: "REELS", access_token: pageToken }),
+            });
+            const containerData = (await containerRes.json()) as { id?: string; error?: { message: string } };
+            if (!containerData.id) throw new Error(`Meta container error: ${containerData.error?.message ?? "unknown"}`);
+            // 2) publish the container
+            const publishRes = await fetch(`https://graph.facebook.com/v19.0/${igBusinessId}/media_publish`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ creation_id: containerData.id, access_token: pageToken }),
+            });
+            if (!publishRes.ok) throw new Error(`Meta publish error ${publishRes.status}: ${await publishRes.text()}`);
+            externalPostId = ((await publishRes.json().catch(() => ({}))) as { id?: string }).id;
+          } else {
+            // facebook: publish to the Page feed using the numeric Page id + page token.
+            const fbRes = await fetch(`https://graph.facebook.com/v19.0/${page.id}/videos`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ file_url: videoUrl, description: caption, access_token: pageToken }),
+            });
+            if (!fbRes.ok) throw new Error(`Meta (Facebook) publish error ${fbRes.status}: ${await fbRes.text()}`);
+            externalPostId = ((await fbRes.json().catch(() => ({}))) as { id?: string }).id;
+          }
+        } else if (platform === "youtube") {
+          // YouTube Data API v3 — resumable upload
+          const initRes = await fetch("https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status", {
+            method: "POST",
+            headers: { Authorization: `Bearer ${conn.accessToken}`, "Content-Type": "application/json; charset=UTF-8", "X-Upload-Content-Type": "video/*" },
+            body: JSON.stringify({ snippet: { title: draft.title ?? "New Video", description: caption }, status: { privacyStatus: "public" } }),
+          });
+          if (!initRes.ok) throw new Error(`YouTube init error ${initRes.status}: ${await initRes.text()}`);
+          // For URL-based videos, fetch the bytes and upload them
+          if (videoUrl) {
+            const uploadUri = initRes.headers.get("Location");
+            if (!uploadUri) throw new Error("YouTube did not return upload URI");
+            const videoRes = await fetch(videoUrl);
+            const videoBuffer = await videoRes.arrayBuffer();
+            const uploadRes = await fetch(uploadUri, { method: "PUT", headers: { "Content-Type": "video/*", "Content-Length": String(videoBuffer.byteLength) }, body: videoBuffer });
+            if (!uploadRes.ok) throw new Error(`YouTube upload error ${uploadRes.status}`);
+          }
+        } else if (platform === "twitter") {
+          // X/Twitter v2 API — tweet with media
+          const tweetRes = await fetch("https://api.twitter.com/2/tweets", {
+            method: "POST",
+            headers: { Authorization: `Bearer ${conn.accessToken}`, "Content-Type": "application/json" },
+            body: JSON.stringify({ text: caption.slice(0, 280) }),
+          });
+          if (!tweetRes.ok) throw new Error(`Twitter API error ${tweetRes.status}: ${await tweetRes.text()}`);
+        } else if (platform === "linkedin") {
+          // LinkedIn Share API v2
+        const authorUrn = `urn:li:person:${conn.accountHandle ?? "unknown"}`;
+          const shareRes = await fetch("https://api.linkedin.com/v2/ugcPosts", {
+            method: "POST",
+            headers: { Authorization: `Bearer ${conn.accessToken}`, "Content-Type": "application/json", "X-Restli-Protocol-Version": "2.0.0" },
+            body: JSON.stringify({ author: authorUrn, lifecycleState: "PUBLISHED", specificContent: { "com.linkedin.ugc.ShareContent": { shareCommentary: { text: caption }, shareMediaCategory: "VIDEO", media: [{ status: "READY", description: { text: caption }, media: videoUrl, title: { text: draft.title ?? "New Video" } }] } }, visibility: { "com.linkedin.ugc.MemberNetworkVisibility": "PUBLIC" } }),
+          });
+          if (!shareRes.ok) throw new Error(`LinkedIn API error ${shareRes.status}: ${await shareRes.text()}`);
+        } else {
+          throw new TRPCError({ code: "BAD_REQUEST", message: `Platform "${platform}" is not yet supported for direct posting.` });
+        }
+      })();
+      postedPlatforms.push(platform);
+      // Link the post to the editing choices used, so future edits learn from measured outcomes.
+      await recordPostedClip({
+        userId: user.id, draftId: draft.id, platform, connectionId: usedConnId ?? null, externalPostId: externalPostId ?? null,
+        editChoices: (draftMeta.editChoices as Record<string, unknown>) ?? null,
+      }).catch((e) => console.warn("[PostNow] performance record failed:", e));
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      console.error(`[PostNow] Failed to post to ${platform}:`, raw);
+      failedPlatforms.push(platform);
+      failures.push({ platform, connectionId: connId ?? usedConnId, reason: friendlyPublishError(raw) });
+    }
+  }
+  // Remember what didn't post so the Review Queue can show "Not posted" with Retry.
+  const prevFailures = ((draftMeta.publishFailures as PublishFailure[]) ?? []).filter((f) => !postedPlatforms.includes(f.platform) && !failures.some((x) => x.platform === f.platform));
+  const stillFailed = input.retry ? failures : [...prevFailures, ...failures];
+  if (failures.length || draftMeta.publishFailures) {
+    await updateVideoDraft(input.draftId, user.id, { generationMetadata: { ...draftMeta, publishFailures: stillFailed, notPosted: stillFailed.length > 0 } });
+  }
+  if (failures.length) {
+    const names = failures.map((f) => PLATFORM_NAMES[f.platform] ?? f.platform).join(", ");
+    void notifyUser(user.id, {
+      kind: "publish_failed", title: `Not posted to ${names}`,
+      body: `${failures[0].reason} Open POST to retry or keep it in your queue.`, url: `/review/${draft.id}`, tag: `publish-fail-${draft.id}`,
+    });
+  }
+  if (postedPlatforms.length === 0) {
+    return { success: false, platforms: postedPlatforms, failedPlatforms, failures };
+  }
+  // Mark draft as posted
+  await updateVideoDraft(input.draftId, user.id, { status: "posted" });
+  // Zero-storage: purge raw video bytes from S3 after successful post
+  const ingestion = await getVideoIngestion(draft.ingestionId ?? 0, user.id).catch(() => null);
+  if (ingestion?.fileKey) {
+    await withStorageRetry(() => storageDelete(ingestion.fileKey!)).catch((err) => {
+      console.warn(`[PostNow] Storage purge failed for key ${ingestion.fileKey}:`, err);
+    });
+  }
+  // Fire-and-forget: the post already succeeded; a notification can never undo that.
+  void notifyOwner({
+    title: "Video Posted",
+    content: `Draft "${draft.title}" posted to ${postedPlatforms.join(", ")} by ${user.name ?? user.email}.${failedPlatforms.length ? ` Failed: ${failedPlatforms.join(", ")}.` : ""}`,
+  });
+  return { success: true, platforms: postedPlatforms, failedPlatforms, failures };
+}
+
+const PLATFORM_NAMES: Record<string, string> = { tiktok: "TikTok", instagram: "Instagram", facebook: "Facebook", youtube: "YouTube", twitter: "X", linkedin: "LinkedIn" };
 
 export const videoRouter = router({
   // ── Ingestion ──────────────────────────────────────────────────────────────
@@ -158,6 +377,7 @@ export const videoRouter = router({
       })
     )
     .mutation(async ({ ctx, input }) => {
+      await consumeEdit(ctx.user);
       // Rate limit check (super_admin is exempt)
       checkGenerationRateLimit(ctx.req, ctx.user);
       // Strip any privileged fields from input (defense in depth)
@@ -298,7 +518,28 @@ Generate a complete viral video content package. Every element MUST be optimized
 
   // ── HITL Review Queue ──────────────────────────────────────────────────────
   listDrafts: protectedProcedure.query(async ({ ctx }) => {
-    return getUserVideoDrafts(ctx.user.id);
+    const drafts = await getUserVideoDrafts(ctx.user.id);
+    const meta = (d: (typeof drafts)[number]) => {
+      const m = d.generationMetadata as unknown;
+      if (typeof m === "string") { try { return JSON.parse(m) as Record<string, unknown>; } catch { return {}; } }
+      return (m as Record<string, unknown>) ?? {};
+    };
+    // Three strikes = permanently gone, whatever path got it there.
+    const struck = drafts.filter((d) => Number(meta(d).rejectCount ?? 0) >= 3);
+    for (const d of struck) await deleteVideoDraft(d.id, ctx.user.id);
+    // An upload that stopped arriving for 30 min becomes a visible failure with Retry (never an endless "Generating").
+    const { uploadIdleMs } = await import("../chunkUpload");
+    for (const d of drafts) {
+      const m = meta(d);
+      if (d.status !== "generating" || m.stage !== "uploading" || uploadIdleMs((m.uploads as string[]) ?? []) < 30 * 60_000) continue;
+      const error = "Your upload didn't finish. Tap Retry on the device you uploaded from, or upload the video again.";
+      await updateVideoDraft(d.id, ctx.user.id, { status: "failed", generationMetadata: { ...m, processing: false, uploadFailed: true, error } });
+      d.status = "failed"; d.generationMetadata = { ...m, uploadFailed: true, error } as typeof d.generationMetadata;
+      void notifyUser(ctx.user.id, { kind: "upload_failed", title: "Upload didn't finish", body: error, url: `/review?upload=${d.id}`, tag: `upload-fail-${d.id}` });
+    }
+    // Blank rejects and drafts with no video (and no edit in progress) never sit in the queue.
+    return drafts.filter((d) => !struck.includes(d)).filter((d) => !(d.status === "rejected" && !(d.rejectionReason ?? "").trim()))
+      .filter((d) => !!meta(d).videoUrl || d.status === "posted" || d.status === "scheduled" || (d.status === "failed" && !!meta(d).uploadFailed) || ((d.status === "generating" || d.status === "failed") && ((meta(d).mediaKeys as unknown[]) ?? []).length > 0));
   }),
 
   getPendingReview: protectedProcedure.query(async ({ ctx }) => {
@@ -354,254 +595,63 @@ Generate a complete viral video content package. Every element MUST be optimized
       return { success: true, auditLogged: true };
     }),
 
-  rejectDraft: protectedProcedure
-    .input(
-      z.object({
-        id: z.number(),
-        reason: z.string().optional(),
-        regenerationPrompt: z.string().optional(),
-      })
-    )
+  // ── Instant Post (Boom) ────────────────────────────────────────────────────
+  /** Approve = save to phone (client) + auto-post now, or auto-schedule under the 2/day rule. */
+  approveAndPublish: protectedProcedure
+    .input(z.object({ draftId: z.number() }))
     .mutation(async ({ ctx, input }) => {
-      const draft = await getVideoDraft(input.id, ctx.user.id);
+      const { approveAndPublish } = await import("../autopublish");
+      return approveAndPublish(ctx.user, input.draftId);
+    }),
+
+  /** iPhone needs a manual "Save" tap: keep the edit until it's saved, then let cleanup start its 30-minute timer. */
+  holdForSave: protectedProcedure
+    .input(z.object({ draftId: z.number(), hold: z.boolean() }))
+    .mutation(async ({ ctx, input }) => {
+      const draft = await getVideoDraft(input.draftId, ctx.user.id);
+      if (!draft) return { success: false };
+      const m = (typeof draft.generationMetadata === "string" ? JSON.parse(draft.generationMetadata) : draft.generationMetadata ?? {}) as Record<string, unknown>;
+      await updateVideoDraft(input.draftId, ctx.user.id, { generationMetadata: { ...m, savePending: input.hold, ...(input.hold ? {} : { doneAt: Date.now() }) } });
+      return { success: true };
+    }),
+
+  /** Publish failure → Retry: re-post only the platforms that failed. */
+  retryPublish: protectedProcedure
+    .input(z.object({ draftId: z.number() }))
+    .mutation(async ({ ctx, input }) => {
+      const draft = await getVideoDraft(input.draftId, ctx.user.id);
       if (!draft) throw new TRPCError({ code: "NOT_FOUND", message: "Draft not found" });
-      await updateVideoDraft(input.id, ctx.user.id, {
-        status: "rejected",
-        rejectionReason: input.reason,
-        regenerationPrompt: input.regenerationPrompt,
+      const m = (typeof draft.generationMetadata === "string" ? JSON.parse(draft.generationMetadata) : draft.generationMetadata ?? {}) as Record<string, unknown>;
+      const failed = (m.publishFailures as PublishFailure[]) ?? [];
+      if (!failed.length) throw new TRPCError({ code: "BAD_REQUEST", message: "Nothing to retry — this post has no failed platforms." });
+      const ids = failed.map((f) => f.connectionId).filter((x): x is number => typeof x === "number");
+      return publishDraft(ctx.user, { draftId: input.draftId, connectionIds: ids, platforms: ids.length ? [] : failed.map((f) => f.platform), retry: true });
+    }),
+
+  /** Publish failure → Save to queue: keep it approved in the Review Queue, marked "Not posted". */
+  keepNotPosted: protectedProcedure
+    .input(z.object({ draftId: z.number() }))
+    .mutation(async ({ ctx, input }) => {
+      const draft = await getVideoDraft(input.draftId, ctx.user.id);
+      if (!draft) throw new TRPCError({ code: "NOT_FOUND", message: "Draft not found" });
+      const m = (typeof draft.generationMetadata === "string" ? JSON.parse(draft.generationMetadata) : draft.generationMetadata ?? {}) as Record<string, unknown>;
+      await updateVideoDraft(input.draftId, ctx.user.id, {
+        ...(draft.status === "posted" ? {} : { status: "approved" as const }),
+        generationMetadata: { ...m, notPosted: true },
       });
       return { success: true };
     }),
 
-  regenerateDraft: protectedProcedure
-    .input(
-      z.object({
-        originalDraftId: z.number(),
-        feedback: z.string().max(2000),
-      })
-    )
-    .mutation(async ({ ctx, input }) => {
-      const original = await getVideoDraft(input.originalDraftId, ctx.user.id);
-      if (!original) throw new TRPCError({ code: "NOT_FOUND", message: "Original draft not found" });
-
-      const brandProfile = await getBrandProfile(ctx.user.id);
-      const brandContext = brandProfile
-        ? `Brand: ${brandProfile.niche}, Voice: ${brandProfile.brandVoice}, Audience: ${brandProfile.targetAudience}`
-        : "General brand";
-
-      // Also inject live virality context into regenerations
-      const regenNiche = brandProfile?.niche ?? "general";
-      const regenViralityContext = await buildViralityContext(
-        (original.targetPlatforms as string[] | null) ?? [],
-        regenNiche
-      ).catch(() => "");
-
-      const userPrompt = `Regenerate a viral video content package.
-Original title: "${original.title}"
-Creator feedback: "${input.feedback}"
-Brand context: ${brandContext}
-Target platforms: ${(original.targetPlatforms as string[] | null)?.join(", ") ?? "All"}
-${regenViralityContext ? `\n${regenViralityContext}\n` : ""}
-Create a completely new angle based on the feedback, optimized for the live trends above.`;
-
-      const response = await invokeLLM({
-        messages: [
-          { role: "system", content: "You are an expert viral social media content creator. Respond with valid JSON." },
-          { role: "user", content: userPrompt },
-        ],
-        response_format: {
-          type: "json_schema",
-          json_schema: {
-            name: "video_content_package",
-            strict: true,
-            schema: {
-              type: "object",
-              properties: {
-                title: { type: "string" },
-                hookLine: { type: "string" },
-                script: { type: "string" },
-                caption: { type: "string" },
-                hashtags: { type: "string" },
-                callToAction: { type: "string" },
-                thumbnailPrompt: { type: "string" },
-              },
-              required: ["title", "hookLine", "script", "caption", "hashtags", "callToAction", "thumbnailPrompt"],
-              additionalProperties: false,
-            },
-          },
-        },
-      });
-
-      const content = response.choices[0]?.message?.content;
-      if (!content) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Regeneration failed" });
-      const parsed = JSON.parse(content as string) as {
-        title: string; hookLine: string; script: string; caption: string;
-        hashtags: string; callToAction: string; thumbnailPrompt: string;
-      };
-
-      let thumbnailUrl: string | undefined;
-      let thumbnailKey: string | undefined;
-      try {
-        const { url: imgUrl } = await generateImage({ prompt: `${parsed.thumbnailPrompt}. Professional social media thumbnail, eye-catching.` });
-        if (!imgUrl) throw new Error("No image URL returned");
-        const imgResponse = await fetch(imgUrl as string);
-        const imgBuffer = Buffer.from(await imgResponse.arrayBuffer());
-        const stored = await storagePut(`thumbnails/${ctx.user.id}/${Date.now()}.png`, imgBuffer, "image/png");
-        thumbnailKey = stored.key;
-        thumbnailUrl = stored.url;
-      } catch { /* thumbnail optional */ }
-
-      const newDraftId = await createVideoDraft({
-        userId: ctx.user.id,
-        ingestionId: original.ingestionId ?? undefined,
-        title: parsed.title,
-        hookLine: parsed.hookLine,
-        script: parsed.script,
-        caption: parsed.caption,
-        hashtags: parsed.hashtags,
-        callToAction: parsed.callToAction,
-        thumbnailKey,
-        thumbnailUrl,
-        status: "pending_review",
-        generationPrompt: userPrompt,
-        regenerationPrompt: input.feedback,
-        targetPlatforms: original.targetPlatforms as string[] | null ?? [],
-      });
-
-      return { newDraftId };
-    }),
-
-  // ── Instant Post (Boom) ────────────────────────────────────────────────────
   postNow: protectedProcedure
     .input(
       z.object({
         draftId: z.number(),
-        platforms: z.array(z.string()),
+        platforms: z.array(z.string()).default([]),
+        connectionIds: z.array(z.number()).optional(), // specific accounts (multi-account)
       })
     )
     .mutation(async ({ ctx, input }) => {
-      // Tier check: social posting requires Pro or Top Tier
-      if (!isSuperAdmin(ctx.user) && ctx.user.tier === "starter") {
-        throw new TRPCError({
-          code: "FORBIDDEN",
-          message: "Social platform posting requires Pro or Top Tier subscription.",
-        });
-      }
-      const draft = await getVideoDraft(input.draftId, ctx.user.id);
-      if (!draft) throw new TRPCError({ code: "NOT_FOUND", message: "Draft not found" });
-      if (draft.status !== "approved") {
-        throw new TRPCError({ code: "BAD_REQUEST", message: "Draft must be approved before posting" });
-      }
-      // Zero-storage pipeline:
-      // 1. Push to each connected platform with exponential backoff retry
-      // 2. Mark draft as posted
-      // 3. Purge raw video bytes from S3 immediately after successful post
-      const postedPlatforms: string[] = [];
-      const failedPlatforms: string[] = [];
-      for (const platform of input.platforms) {
-        try {
-          await withPlatformRetry(async () => {
-            const conn = await getSocialConnectionByPlatform(ctx.user.id, platform);
-            if (!conn?.accessToken) {
-              throw new TRPCError({
-                code: "PRECONDITION_FAILED",
-                message: `${platform} is not connected. Go to Social Connections to authorize your account.`,
-              });
-            }
-            // Get video URL from the ingestion record (video_drafts has no videoUrl column)
-            const ingestionForUrl = await getVideoIngestion(draft.ingestionId ?? 0, ctx.user.id).catch(() => null);
-            const videoUrl = ingestionForUrl?.fileUrl ?? undefined;
-            const caption = `${draft.caption ?? ""}\n\n${draft.hashtags ?? ""}`.trim();
-
-            if (platform === "tiktok") {
-              // TikTok Content Posting API v2
-              const initRes = await fetch("https://open.tiktokapis.com/v2/post/publish/inbox/video/init/", {
-                method: "POST",
-                headers: { Authorization: `Bearer ${conn.accessToken}`, "Content-Type": "application/json; charset=UTF-8" },
-                body: JSON.stringify({ post_info: { title: draft.title ?? caption, privacy_level: "SELF_ONLY", disable_duet: false, disable_comment: false, disable_stitch: false, video_cover_timestamp_ms: 1000 }, source_info: { source: "PULL_FROM_URL", video_url: videoUrl } }),
-              });
-              if (!initRes.ok) throw new Error(`TikTok API error ${initRes.status}: ${await initRes.text()}`);
-            } else if (platform === "instagram" || platform === "facebook") {
-              // Meta Graph API — create container then publish
-              const igAccountId = conn.accountHandle;
-              if (!igAccountId) throw new Error("Instagram account ID not found in connection record");
-              const containerRes = await fetch(`https://graph.facebook.com/v19.0/${igAccountId}/media`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ video_url: videoUrl, caption, media_type: "REELS", access_token: conn.accessToken }),
-              });
-              const containerData = await containerRes.json() as { id?: string; error?: { message: string } };
-              if (!containerData.id) throw new Error(`Meta container error: ${containerData.error?.message ?? "unknown"}`);
-              const publishRes = await fetch(`https://graph.facebook.com/v19.0/${igAccountId}/media_publish`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ creation_id: containerData.id, access_token: conn.accessToken }),
-              });
-              if (!publishRes.ok) throw new Error(`Meta publish error ${publishRes.status}: ${await publishRes.text()}`);
-            } else if (platform === "youtube") {
-              // YouTube Data API v3 — resumable upload
-              const initRes = await fetch("https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status", {
-                method: "POST",
-                headers: { Authorization: `Bearer ${conn.accessToken}`, "Content-Type": "application/json; charset=UTF-8", "X-Upload-Content-Type": "video/*" },
-                body: JSON.stringify({ snippet: { title: draft.title ?? "New Video", description: caption }, status: { privacyStatus: "public" } }),
-              });
-              if (!initRes.ok) throw new Error(`YouTube init error ${initRes.status}: ${await initRes.text()}`);
-              // For URL-based videos, fetch the bytes and upload them
-              if (videoUrl) {
-                const uploadUri = initRes.headers.get("Location");
-                if (!uploadUri) throw new Error("YouTube did not return upload URI");
-                const videoRes = await fetch(videoUrl);
-                const videoBuffer = await videoRes.arrayBuffer();
-                const uploadRes = await fetch(uploadUri, { method: "PUT", headers: { "Content-Type": "video/*", "Content-Length": String(videoBuffer.byteLength) }, body: videoBuffer });
-                if (!uploadRes.ok) throw new Error(`YouTube upload error ${uploadRes.status}`);
-              }
-            } else if (platform === "twitter") {
-              // X/Twitter v2 API — tweet with media
-              const tweetRes = await fetch("https://api.twitter.com/2/tweets", {
-                method: "POST",
-                headers: { Authorization: `Bearer ${conn.accessToken}`, "Content-Type": "application/json" },
-                body: JSON.stringify({ text: caption.slice(0, 280) }),
-              });
-              if (!tweetRes.ok) throw new Error(`Twitter API error ${tweetRes.status}: ${await tweetRes.text()}`);
-            } else if (platform === "linkedin") {
-              // LinkedIn Share API v2
-            const authorUrn = `urn:li:person:${conn.accountHandle ?? "unknown"}`;
-              const shareRes = await fetch("https://api.linkedin.com/v2/ugcPosts", {
-                method: "POST",
-                headers: { Authorization: `Bearer ${conn.accessToken}`, "Content-Type": "application/json", "X-Restli-Protocol-Version": "2.0.0" },
-                body: JSON.stringify({ author: authorUrn, lifecycleState: "PUBLISHED", specificContent: { "com.linkedin.ugc.ShareContent": { shareCommentary: { text: caption }, shareMediaCategory: "VIDEO", media: [{ status: "READY", description: { text: caption }, media: videoUrl, title: { text: draft.title ?? "New Video" } }] } }, visibility: { "com.linkedin.ugc.MemberNetworkVisibility": "PUBLIC" } }),
-              });
-              if (!shareRes.ok) throw new Error(`LinkedIn API error ${shareRes.status}: ${await shareRes.text()}`);
-            } else {
-              throw new TRPCError({ code: "BAD_REQUEST", message: `Platform "${platform}" is not yet supported for direct posting.` });
-            }
-          }, platform);
-          postedPlatforms.push(platform);
-        } catch (err) {
-          console.error(`[PostNow] Failed to post to ${platform} after retries:`, err);
-          failedPlatforms.push(platform);
-        }
-      }
-      if (postedPlatforms.length === 0) {
-        throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: `Failed to post to all platforms: ${failedPlatforms.join(", ")}`,
-        });
-      }
-      // Mark draft as posted
-      await updateVideoDraft(input.draftId, ctx.user.id, { status: "posted" });
-      // Zero-storage: purge raw video bytes from S3 after successful post
-      const ingestion = await getVideoIngestion(draft.ingestionId ?? 0, ctx.user.id).catch(() => null);
-      if (ingestion?.fileKey) {
-        await withStorageRetry(() => storageDelete(ingestion.fileKey!)).catch((err) => {
-          console.warn(`[PostNow] Storage purge failed for key ${ingestion.fileKey}:`, err);
-        });
-      }
-      await notifyOwner({
-        title: "Video Posted",
-        content: `Draft "${draft.title}" posted to ${postedPlatforms.join(", ")} by ${ctx.user.name ?? ctx.user.email}.${failedPlatforms.length ? ` Failed: ${failedPlatforms.join(", ")}.` : ""}`,
-      });
-      return { success: true, platforms: postedPlatforms, failedPlatforms };
+      return publishDraft(ctx.user, input);
     }),
 
   // ── AI Video Edit Plan ─────────────────────────────────────────────────────
@@ -621,6 +671,7 @@ Create a completely new angle based on the feedback, optimized for the live tren
       })
     )
     .mutation(async ({ ctx, input }) => {
+      await requireFeature(ctx.user, "edit");
       const draft = await getVideoDraft(input.draftId, ctx.user.id);
       if (!draft) throw new TRPCError({ code: "NOT_FOUND", message: "Draft not found" });
 
@@ -754,6 +805,7 @@ Create a detailed editing plan that will maximize retention and virality.`;
       })
     )
     .mutation(async ({ ctx, input }) => {
+      await consumeEdit(ctx.user);
       checkGenerationRateLimit(ctx.req, ctx.user);
       const brandProfile = await getBrandProfile(ctx.user.id);
       const brandContext = brandProfile
@@ -889,58 +941,53 @@ Create a detailed editing plan that will maximize retention and virality.`;
       })
     )
     .mutation(async ({ ctx, input }) => {
+      await consumeEdit(ctx.user);
       checkGenerationRateLimit(ctx.req, ctx.user);
 
       const brandProfile = await getBrandProfile(ctx.user.id);
       const defaultPrompt = `Dynamic product reveal with smooth camera movement, cinematic lighting, ${brandProfile?.brandVoice ?? "bold and energetic"} aesthetic, vertical 9:16 format for social media.`;
       const prompt = input.prompt || defaultPrompt;
 
+      // Submit to Fal.ai (fast) — do NOT block on the multi-minute render.
+      let requestId: string;
       try {
-        const result = await generateVideoFromImage(
-          input.imageUrl,
-          prompt,
-          input.durationSeconds,
-        );
-
-        // Create a draft record
-        const draftId = await createVideoDraft({
-          userId: ctx.user.id,
-          title: input.title ?? "AI Video from Image",
-          status: "approved",
-          script: prompt,
-          thumbnailUrl: input.imageUrl,
-          generationMetadata: {
-            type: "image_to_video",
-            sourceImageUrl: input.imageUrl,
-            videoUrl: result.videoUrl,
-            requestId: result.requestId,
-            generationDurationMs: result.durationMs,
-            prompt,
-          },
-          targetPlatforms: ["tiktok", "instagram", "youtube"],
-        });
-
-        return {
-          draftId,
-          videoUrl: result.videoUrl,
-          requestId: result.requestId,
-          generationDurationMs: result.durationMs,
-        };
+        requestId = await submitVideoJob(input.imageUrl, prompt, input.durationSeconds);
       } catch (err) {
         if (err instanceof VideoApiError) {
           throw new TRPCError({
             code: err.errorType === "auth" ? "UNAUTHORIZED" :
                   err.errorType === "rate_limit" ? "TOO_MANY_REQUESTS" :
-                  err.errorType === "timeout" ? "TIMEOUT" :
                   "INTERNAL_SERVER_ERROR",
             message: err.message,
           });
         }
         throw new TRPCError({
           code: "INTERNAL_SERVER_ERROR",
-          message: `Video generation failed: ${err instanceof Error ? err.message : "unknown error"}`,
+          message: `Video submission failed: ${err instanceof Error ? err.message : "unknown error"}`,
         });
       }
+
+      const baseMetadata: Record<string, unknown> = {
+        type: "image_to_video",
+        sourceImageUrl: input.imageUrl,
+        prompt,
+      };
+
+      // Persist a placeholder draft BEFORE polling so the job survives the
+      // request/ingress lifetime and is observable via video.getDraft.
+      const draftId = await createVideoDraft({
+        userId: ctx.user.id,
+        title: input.title ?? "AI Video from Image",
+        status: "generating",
+        script: prompt,
+        thumbnailUrl: input.imageUrl,
+        generationMetadata: { ...baseMetadata, requestId, startedAt: Date.now() },
+        targetPlatforms: ["tiktok", "instagram", "youtube"],
+      });
+
+      runVideoGenerationInBackground({ draftId, userId: ctx.user.id, requestId, baseMetadata });
+
+      return { draftId, status: "generating" as const, requestId };
     }),
 
   // ── Real Product Video Generation ──────────────────────────────────────────
@@ -961,13 +1008,17 @@ Create a detailed editing plan that will maximize retention and virality.`;
         productImageUrl: z.string().url().optional(),
         productPrice: z.string().optional(),
         productUrl: z.string().optional(),
+        mediaSource: z.enum(["product", "upload"]).optional(),
+        mediaUrls: z.array(z.string().url()).max(10).optional(),
+        mediaMimeTypes: z.array(z.string()).max(10).optional(),
         hookHeadline: z.string().max(200),
         bodyText: z.string().max(500),
         callToAction: z.string().max(200),
         hashtags: z.string().max(500).optional(),
       })
     )
-    .mutation(async ({ ctx, input }) => {
+    .mutation(async ({ ctx, input }) => { const useFal = process.env.USE_FAL_AI === "true";
+      await requireFeature(ctx.user, "ecommerce");
       // Rate limit check
       checkGenerationRateLimit(ctx.req, ctx.user);
 
@@ -985,68 +1036,63 @@ Create a detailed editing plan that will maximize retention and virality.`;
       // Build a viral motion prompt for the video API
       const videoPrompt = `Cinematic product showcase video: ${input.productTitle}. ${brandVoice} style, ${brandContext} aesthetic. Smooth camera movement, dramatic lighting transitions, product rotating or being revealed with energy and motion. High-end commercial quality, vertical 9:16 format for TikTok/Reels. No text overlays.`;
 
-      let videoResult: { videoUrl: string; requestId: string; durationMs: number };
-
+      // Submit to Fal.ai (fast); render happens in the background.
+      let requestId: string;
       try {
-        videoResult = await generateVideoFromImage(
-          input.productImageUrl,
-          videoPrompt,
-          5, // 5-second video
-        );
+        requestId = await submitVideoJob(input.productImageUrl, videoPrompt, 5);
       } catch (err) {
         if (err instanceof VideoApiError) {
           throw new TRPCError({
             code: err.errorType === "auth" ? "UNAUTHORIZED" :
                   err.errorType === "rate_limit" ? "TOO_MANY_REQUESTS" :
-                  err.errorType === "timeout" ? "TIMEOUT" :
                   "INTERNAL_SERVER_ERROR",
             message: err.message,
           });
         }
         throw new TRPCError({
           code: "INTERNAL_SERVER_ERROR",
-          message: `Video generation failed: ${err instanceof Error ? err.message : "unknown error"}`,
+          message: `Video submission failed: ${err instanceof Error ? err.message : "unknown error"}`,
         });
       }
 
-      // Create a draft record for tracking
+      const caption = {
+        hookHeadline: input.hookHeadline,
+        bodyText: input.bodyText,
+        callToAction: input.callToAction,
+        hashtags: input.hashtags ?? "",
+      };
+      const baseMetadata: Record<string, unknown> = {
+        type: "shoppable_video",
+        productTitle: input.productTitle,
+        productPrice: input.productPrice,
+        productUrl: input.productUrl,
+        mediaSource: input.mediaSource ?? "product",
+        mediaUrls: input.mediaUrls ?? [input.productImageUrl],
+        caption,
+        brandContext,
+        generatedAt: Date.now(),
+      };
+
+      // Persist placeholder draft BEFORE polling.
       const draftId = await createVideoDraft({
         userId: ctx.user.id,
         title: `Shoppable: ${input.productTitle}`,
-        status: "approved",
+        status: "generating",
+        caption: input.bodyText, hashtags: input.hashtags, hookLine: input.hookHeadline, callToAction: input.callToAction,
         script: `${input.hookHeadline}\n\n${input.bodyText}\n\n${input.callToAction}`,
         thumbnailUrl: input.productImageUrl,
-        generationMetadata: {
-          type: "shoppable_video",
-          productTitle: input.productTitle,
-          productPrice: input.productPrice,
-          productUrl: input.productUrl,
-          videoUrl: videoResult.videoUrl,
-          requestId: videoResult.requestId,
-          generationDurationMs: videoResult.durationMs,
-          caption: {
-            hookHeadline: input.hookHeadline,
-            bodyText: input.bodyText,
-            callToAction: input.callToAction,
-            hashtags: input.hashtags,
-          },
-          brandContext,
-          generatedAt: Date.now(),
-        },
+        generationMetadata: { ...baseMetadata, requestId, startedAt: Date.now() },
         targetPlatforms: ["tiktok", "instagram", "youtube"],
       });
 
+      if (!useFal) { const videoUrl = await compileShoppableSlideshow({ userId: ctx.user.id, productImageUrl: input.productImageUrl, mediaUrls: input.mediaUrls, mediaMimeTypes: input.mediaMimeTypes, hook: input.hookHeadline, callToAction: input.callToAction }); await updateVideoDraft(draftId, ctx.user.id, { status: "approved", generationMetadata: { ...baseMetadata, videoUrl, provider: "built-in-editor" } }); return { draftId, status: "approved" as const, caption: input.bodyText, videoUrl }; }
+        runVideoGenerationInBackground({ draftId, userId: ctx.user.id, requestId, baseMetadata });
+
       return {
         draftId,
-        videoUrl: videoResult.videoUrl,
-        requestId: videoResult.requestId,
-        generationDurationMs: videoResult.durationMs,
-        caption: {
-          hookHeadline: input.hookHeadline,
-          bodyText: input.bodyText,
-          callToAction: input.callToAction,
-          hashtags: input.hashtags ?? "",
-        },
+        status: "generating" as const,
+        requestId,
+        caption,
       };
     }),
 
@@ -1057,4 +1103,55 @@ Create a detailed editing plan that will maximize retention and virality.`;
     return checkVideoApiHealth();
   }),
 });
-import { generateVideoFromImage, VideoApiError, checkVideoApiHealth } from "../videoApi";
+import {
+  generateVideoFromImage,
+  submitVideoJob,
+  pollForCompletion,
+  VideoApiError,
+  checkVideoApiHealth,
+} from "../videoApi";
+import { COMING_SOON_PLATFORMS } from "../socialOAuth";
+
+/**
+ * Background video generation runner (fire-and-forget).
+ *
+ * Fal Kling renders take 3-4 minutes — far longer than the HTTP request /
+ * ingress connection lifetime. So the tRPC mutations persist a draft with
+ * status "generating" immediately, then call this to poll Fal in the
+ * background and patch the draft once the .mp4 is ready. The client polls
+ * video.getDraft(draftId) until generationMetadata.videoUrl appears (or the
+ * draft flips to "rejected" with a rejectionReason).
+ */
+function runVideoGenerationInBackground(params: {
+  draftId: number;
+  userId: number;
+  requestId: string;
+  baseMetadata: Record<string, unknown>;
+}): void {
+  const { draftId, userId, requestId, baseMetadata } = params;
+  void (async () => {
+    const startedAt = Date.now();
+    try {
+      const videoUrl = await pollForCompletion(requestId, 300_000);
+      await updateVideoDraft(draftId, userId, {
+        status: "approved",
+        generationMetadata: {
+          ...baseMetadata,
+          requestId,
+          videoUrl,
+          generationDurationMs: Date.now() - startedAt,
+          completedAt: Date.now(),
+        },
+      });
+      console.log(`[video] draft ${draftId} completed → ${videoUrl}`);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Unknown generation error";
+      await updateVideoDraft(draftId, userId, {
+        status: "rejected",
+        rejectionReason: `Video generation failed: ${message}`,
+        generationMetadata: { ...baseMetadata, requestId, error: message, failedAt: Date.now() },
+      }).catch(() => {});
+      console.error(`[video] draft ${draftId} failed:`, message);
+    }
+  })();
+}

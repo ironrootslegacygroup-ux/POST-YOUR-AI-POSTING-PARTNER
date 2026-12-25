@@ -1,18 +1,11 @@
 import { z } from "zod";
-import { getAllUsers, updateUserTier, getSecurityAuditLogs, getBlockedEntities, unblockEntity } from "../db";
+import { getAllUsers, getSecurityAuditLogs, getBlockedEntities, unblockEntity } from "../db";
 import { adminProcedure, router, superAdminProcedure } from "../_core/trpc";
 
 export const adminRouter = router({
   listUsers: adminProcedure.query(async () => {
     return getAllUsers();
   }),
-
-  setUserTier: adminProcedure
-    .input(z.object({ userId: z.number(), tier: z.enum(["starter", "pro", "top_tier"]) }))
-    .mutation(async ({ input }) => {
-      await updateUserTier(input.userId, input.tier);
-      return { success: true };
-    }),
 
   // ── Security Panel — super_admin only ─────────────────────────────────────
   getSecurityLogs: superAdminProcedure

@@ -13,10 +13,6 @@ export default function AdminPanel() {
   const { user } = useAuth();
   const [, navigate] = useLocation();
   const { data: users, refetch } = trpc.admin.listUsers.useQuery();
-  const setTier = trpc.admin.setUserTier.useMutation({
-    onSuccess: () => { toast.success("Tier updated"); refetch(); },
-    onError: (err) => toast.error(err.message),
-  });
 
   if (user?.role !== "admin") {
     return (
@@ -71,29 +67,15 @@ export default function AdminPanel() {
                       </td>
                       <td className="py-3 px-4">
                         <Badge className={
-                          u.tier === "top_tier" ? "bg-chart-3/20 text-chart-3 border-chart-3/30" :
-                          u.tier === "pro" ? "bg-primary/20 text-primary border-primary/30" :
+                          u.tier === "pro" ? "bg-chart-3/20 text-chart-3 border-chart-3/30" :
+                          u.tier === "starter" ? "bg-primary/20 text-primary border-primary/30" :
                           "bg-muted text-muted-foreground"
                         }>
                           {u.tier}
                         </Badge>
                       </td>
                       <td className="py-3 px-4 text-muted-foreground">{u.onboardingCompleted ? "✓" : "—"}</td>
-                      <td className="py-3 pl-4">
-                        <Select
-                          value={u.tier}
-                          onValueChange={(val) => setTier.mutate({ userId: u.id, tier: val as "starter" | "pro" | "top_tier" })}
-                        >
-                          <SelectTrigger className="w-32 h-7 text-xs bg-input border-border">
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value="starter">Starter</SelectItem>
-                            <SelectItem value="pro">Pro</SelectItem>
-                            <SelectItem value="top_tier">Top Tier</SelectItem>
-                          </SelectContent>
-                        </Select>
-                      </td>
+                      <td className="py-3 pl-4 text-xs text-muted-foreground">Set by Stripe</td>
                     </tr>
                   ))}
                 </tbody>

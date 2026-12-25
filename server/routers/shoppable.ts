@@ -1,3 +1,4 @@
+import { requireFeature } from "./../billing";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import {
@@ -11,25 +12,17 @@ import {
 } from "../db";
 import { protectedProcedure, router } from "../_core/trpc";
 import { isSuperAdmin } from "../_core/security";
-import { syncShopifyCatalog } from "../shopify";
+import { syncShopifyCatalog, shopifyRedirectUri } from "../shopify";
+import { ENV } from "../_core/env";
+import { COMING_SOON_PLATFORMS, getSocialPlatformStatus } from "../socialOAuth";
 import { verifyShopifyToken, shopifyAppConfigured } from "../shopify";
 import { invokeLLM } from "../_core/llm";
 import { getBrandProfile } from "../db";
 import { buildMatrixOptimizedPrompt, selectOptimalHookArchetype, recordGenerationResult } from "../viralityCoreMatrix";
 
-function requireTopTierOrSuperAdmin(tier: string, user: import("../../drizzle/schema").User) {
-  if (isSuperAdmin(user)) return; // super_admin bypasses all tier gates
-  if (tier !== "top_tier") {
-    throw new TRPCError({
-      code: "FORBIDDEN",
-      message: "Shoppable video features require Top Tier subscription.",
-    });
-  }
-}
-
 export const shoppableRouter = router({
   getShopifyConnection: protectedProcedure.query(async ({ ctx }) => {
-    requireTopTierOrSuperAdmin(ctx.user.tier, ctx.user);
+    await requireFeature(ctx.user, "ecommerce");
     return getShopifyConnection(ctx.user.id);
   }),
 
@@ -41,7 +34,7 @@ export const shoppableRouter = router({
       })
     )
     .mutation(async ({ ctx, input }) => {
-      requireTopTierOrSuperAdmin(ctx.user.tier, ctx.user);
+      await requireFeature(ctx.user, "ecommerce");
       await upsertShopifyConnection({
         userId: ctx.user.id,
         shopDomain: input.shopDomain,
@@ -69,7 +62,7 @@ export const shoppableRouter = router({
       })
     )
     .mutation(async ({ ctx, input }) => {
-      requireTopTierOrSuperAdmin(ctx.user.tier, ctx.user);
+      await requireFeature(ctx.user, "ecommerce");
 
       // If explicit products provided (e.g. test/manual), upsert them directly
       if (input.products && input.products.length > 0) {
@@ -92,7 +85,7 @@ export const shoppableRouter = router({
     }),
 
   listProducts: protectedProcedure.query(async ({ ctx }) => {
-    requireTopTierOrSuperAdmin(ctx.user.tier, ctx.user);
+    await requireFeature(ctx.user, "ecommerce");
     return getUserProducts(ctx.user.id);
   }),
 
@@ -117,7 +110,12 @@ export const shoppableRouter = router({
     }
     return {
       appConfigured,
-      redirectUri: `${process.env.APP_BASE_URL ?? "https://ai-videopst-jjxu76hj.manus.space"}/api/shopify/callback`,
+      appUrl: ENV.shopifyAppUrl,
+      redirectUri: shopifyRedirectUri(),
+      clientIdHint: ENV.shopifyApiKey ? `${ENV.shopifyApiKey.slice(0, 6)}…${ENV.shopifyApiKey.slice(-4)}` : "",
+      socialCallbacks: Object.keys(getSocialPlatformStatus())
+        .filter((p) => !COMING_SOON_PLATFORMS.has(p))
+        .map((p) => ({ platform: p, url: `${ENV.appBaseUrl}/api/social/callback/${p}` })),
       scopes: "read_products",
       connection: conn
         ? {
@@ -134,7 +132,7 @@ export const shoppableRouter = router({
   getDraftTags: protectedProcedure
     .input(z.object({ draftId: z.number() }))
     .query(async ({ ctx, input }) => {
-      requireTopTierOrSuperAdmin(ctx.user.tier, ctx.user);
+      await requireFeature(ctx.user, "ecommerce");
       return getDraftProductTags(input.draftId, ctx.user.id);
     }),
 
@@ -147,7 +145,7 @@ export const shoppableRouter = router({
       })
     )
     .mutation(async ({ ctx, input }) => {
-      requireTopTierOrSuperAdmin(ctx.user.tier, ctx.user);
+      await requireFeature(ctx.user, "ecommerce");
       await addProductTag({
         draftId: input.draftId,
         productId: input.productId,
@@ -160,7 +158,7 @@ export const shoppableRouter = router({
   untagProduct: protectedProcedure
     .input(z.object({ tagId: z.number() }))
     .mutation(async ({ ctx, input }) => {
-      requireTopTierOrSuperAdmin(ctx.user.tier, ctx.user);
+      await requireFeature(ctx.user, "ecommerce");
       await removeProductTag(input.tagId, ctx.user.id);
       return { success: true };
     }),
@@ -181,7 +179,7 @@ export const shoppableRouter = router({
       })
     )
     .mutation(async ({ ctx, input }) => {
-      requireTopTierOrSuperAdmin(ctx.user.tier, ctx.user);
+      await requireFeature(ctx.user, "ecommerce");
 
       // ── Dynamic Brand Profile injection ──────────────────────────────────
       const brandProfile = await getBrandProfile(ctx.user.id);
@@ -223,7 +221,7 @@ Apply your viral hook memory. Choose the most powerful hook archetype for this p
               properties: {
                 hookHeadline: { type: "string", description: "Viral hook headline — the first 3 seconds of the video (max 100 chars)" },
                 bodyText: { type: "string", description: "Engaging body text (2-3 sentences, value delivery)" },
-                callToAction: { type: "string", description: "Direct CTA with product link placeholder" },
+                callToAction: { type: "string", description: "Short direct CTA only. NEVER include a URL, link, domain, www, or http/https in callToAction." },
                 hashtags: { type: "string", description: "8 hashtags: 3 broad + 3 niche + 2 trending, space-separated" },
                 hookArchetype: { type: "string", description: "Which hook archetype was used and why" },
                 viralityScore: { type: "number", description: "Self-rated virality score 1-10" },
@@ -251,9 +249,17 @@ Apply your viral hook memory. Choose the most powerful hook archetype for this p
       };
 
       const productLink = input.productUrl ?? "";
-      const ctaWithLink = productLink
-        ? `${parsed.callToAction} → ${productLink}`
-        : parsed.callToAction;
+      const strippedCta = String(parsed.callToAction || "Shop now")
+        .replace(/https?:\/\/\S+/gi, " ")
+        .replace(/\bwww\.\S+/gi, " ")
+        .replace(/\(?\s*link in bio\s*\)?/gi, " ")
+        .replace(/\s+/g, " ")
+        .replace(/\s+([,.!?])/g, "$1")
+        .trim()
+        .replace(/[-\u2013\u2014:;,]+$/, "")
+        .trim();
+      const shortCta = (strippedCta || "Shop now").slice(0, 120).trim();
+      const ctaWithLink = shortCta + " (link in bio)";
 
       const captionBlock = `${parsed.hookHeadline}\n\n${parsed.bodyText}\n\n${ctaWithLink}\n\n${parsed.hashtags}`;
 

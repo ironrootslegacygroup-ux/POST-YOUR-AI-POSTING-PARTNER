@@ -1,3 +1,4 @@
+import { topLevelRedirect } from "@/lib/utils";
 /**
  * Shoppable Video Generator
  *
@@ -11,6 +12,7 @@
  */
 import { useEffect, useRef, useState, useCallback } from "react";
 import AppLayout from "@/components/AppLayout";
+import { useLocation } from "wouter";
 import { trpc } from "@/lib/trpc";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -447,7 +449,7 @@ function drawCTAButton(
 
 export default function ShoppableVideo() {
   const { data: subData } = trpc.subscription.getMyTier.useQuery();
-  const isTopTier = subData?.tier === "top_tier" || subData?.isSuperAdmin === true;
+  const isTopTier = !!subData?.features.ecommerce;
 
   const {
     data: shopifyConn,
@@ -505,8 +507,38 @@ export default function ShoppableVideo() {
     onError: (err) => toast.error(`AI scene generation failed: ${err.message}`),
   });
 
+  const utils = trpc.useUtils();
+
   // AI-generated scenes state
   const [aiScenes, setAiScenes] = useState<SceneData[]>([]);
+  const [mediaSource, setMediaSource] = useState<"product" | "upload">("product");
+  const [createdDraftId, setCreatedDraftId] = useState<number | null>(null);
+  const [, setLocation] = useLocation();
+  const [uploadedMedia, setUploadedMedia] = useState<Array<{ url: string; mimeType: string; name: string }>>([]);
+  const [uploadingMedia, setUploadingMedia] = useState(false);
+  const mediaInputRef = useRef<HTMLInputElement>(null);
+  const getUploadUrlMut = trpc.video.getUploadUrl.useMutation();
+  const handleMediaFiles = async (files: FileList | null) => {
+    if (!files?.length) return;
+    setUploadingMedia(true);
+    try {
+      const items: Array<{ url: string; mimeType: string; name: string }> = [];
+      for (const file of Array.from(files).slice(0, 10)) {
+        const mimeType = file.type || "application/octet-stream";
+        const up: any = await getUploadUrlMut.mutateAsync({ fileName: file.name, mimeType });
+        const put = await fetch(up.uploadUrl, { method: "PUT", headers: { "Content-Type": mimeType }, body: file });
+        if (!put.ok) throw new Error("Upload failed for " + file.name);
+        items.push({ url: up.fileUrl || up.url, mimeType, name: file.name });
+      }
+      setUploadedMedia((prev) => [...prev, ...items].slice(0, 10));
+      toast.success(items.length + " file(s) uploaded");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Upload failed");
+    } finally {
+      setUploadingMedia(false);
+      if (mediaInputRef.current) mediaInputRef.current.value = "";
+    }
+  };
 
   // ── OAuth redirect handler ─────────────────────────────────────────────────
   const search = useSearch();
@@ -541,7 +573,7 @@ export default function ShoppableVideo() {
       return;
     }
     setDomainError("");
-    window.location.href = `/api/shopify/connect?shop=${encodeURIComponent(domain)}`;
+    topLevelRedirect(`${import.meta.env.BASE_URL}api/shopify/connect?shop=${encodeURIComponent(domain)}`);
   };
 
   const handleResync = () => {
@@ -575,6 +607,8 @@ export default function ShoppableVideo() {
 
   const handleGenerateVideo = useCallback(async () => {
     if (!selectedProduct || !caption || !canvasRef.current) return;
+    if (mediaSource === "upload" && uploadedMedia.length === 0) { toast.error("Upload at least one photo or video first"); return; }
+    setCreatedDraftId(null);
     setVideoState("generating");
     setVideoProgress(0);
     if (videoUrl) {
@@ -584,13 +618,16 @@ export default function ShoppableVideo() {
     setVideoBlob(null);
 
     try {
-      // Step 1: Generate AI-enhanced product scenes on the server
+      // Step 1: Submit the job — returns immediately with a draftId.
       setVideoProgress(5);
-      toast.info("POST AI is generating your video via external API — this may take up to 2 minutes…");
+      toast.info("Fal.ai rendering is disabled by default (5-15/edit). POST AI is preparing your 9:16 video — this can take 2-4 minutes…");
 
-      const result = await generateProductVideoMut.mutateAsync({
+      const { draftId } = await generateProductVideoMut.mutateAsync({
         productTitle: selectedProduct.title,
         productImageUrl: selectedProduct.imageUrl ?? undefined,
+        mediaSource,
+        mediaUrls: mediaSource === "upload" ? uploadedMedia.map((m) => m.url) : selectedProduct.imageUrl ? [selectedProduct.imageUrl] : undefined,
+        mediaMimeTypes: mediaSource === "upload" ? uploadedMedia.map((m) => m.mimeType) : undefined,
         productPrice: selectedProduct.price ?? undefined,
         productUrl: selectedProduct.productUrl ?? undefined,
         hookHeadline: caption.hookHeadline,
@@ -599,18 +636,43 @@ export default function ShoppableVideo() {
         hashtags: caption.hashtags,
       });
 
+      setVideoProgress(15);
+
+      // Step 2: Poll the draft until the background render completes.
+      let renderedUrl: string | null = null;
+      const deadline = Date.now() + 5 * 60 * 1000; // 5 min
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 4000));
+        setCreatedDraftId(draftId ?? null);
+      const draft = await utils.video.getDraft.fetch({ id: draftId });
+        const rawMeta = draft?.generationMetadata as unknown;
+        const meta = (typeof rawMeta === "string" ? JSON.parse(rawMeta) : rawMeta ?? {}) as { videoUrl?: string };
+        if (draft?.status === "approved" && meta.videoUrl) {
+          renderedUrl = meta.videoUrl;
+          break;
+        }
+        if (draft?.status === "rejected") {
+          throw new Error(draft.rejectionReason || "Video generation failed");
+        }
+        setVideoProgress((p) => Math.min(85, p + 4));
+      }
+
+      if (!renderedUrl) {
+        throw new Error("Video is still rendering — check your Drafts in a moment.");
+      }
+
       setVideoProgress(90);
 
       // The API returns a direct .mp4 URL — set it for playback
-      setVideoUrl(result.videoUrl);
+      setVideoUrl(renderedUrl);
       setVideoBlob(null); // No local blob — video is remote
       setVideoState("ready");
       if (videoPreviewRef.current) {
-        videoPreviewRef.current.src = result.videoUrl;
+        videoPreviewRef.current.src = renderedUrl;
         videoPreviewRef.current.load();
       }
       setVideoProgress(100);
-      toast.success(`Video generated in ${Math.round((result.generationDurationMs ?? 0) / 1000)}s! Ready to download.`);
+      toast.success("9:16 video generated! Ready to download.");
     } catch (err) {
       console.error("[VideoEngine]", err);
       const msg = err instanceof Error ? err.message : "Video generation failed.";
@@ -618,7 +680,7 @@ export default function ShoppableVideo() {
       setVideoState("idle");
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedProduct, caption, videoUrl, aiScenes]);
+  }, [selectedProduct, caption, videoUrl, aiScenes, mediaSource, uploadedMedia]);
 
   const handleDownloadVideo = () => {
     if (!videoUrl || !selectedProduct) return;
@@ -1005,10 +1067,30 @@ export default function ShoppableVideo() {
 
                   <Separator />
 
-                  {/* Step 3: Generate Video */}
+                          <div className="space-y-2">
+          <p className="text-sm font-medium">Video media</p>
+          <div className="grid grid-cols-1 min-[420px]:grid-cols-2 gap-2">
+            <Button type="button" variant={mediaSource === "product" ? "default" : "outline"} onClick={() => setMediaSource("product")} className="whitespace-normal h-auto py-2 leading-tight">Product photos</Button>
+            <Button type="button" variant={mediaSource === "upload" ? "default" : "outline"} onClick={() => setMediaSource("upload")} className="whitespace-normal h-auto py-2 leading-tight">Upload mine</Button>
+          </div>
+          {mediaSource === "upload" && (
+            <div className="space-y-2">
+              <input ref={mediaInputRef} type="file" accept="image/*,video/*" multiple className="hidden" onChange={(e) => handleMediaFiles(e.target.files)} />
+              <Button type="button" variant="outline" className="w-full" disabled={uploadingMedia} onClick={() => mediaInputRef.current?.click()}>{uploadingMedia ? "Uploading..." : "Choose photos/videos"}</Button>
+              {uploadedMedia.map((m, i) => (
+                <div key={m.url + i} className="flex items-center justify-between gap-2 text-xs">
+                  <span className="truncate">{m.name}</span>
+                  <button type="button" className="shrink-0 underline" onClick={() => setUploadedMedia((prev) => prev.filter((_, j) => j !== i))}>Remove</button>
+                </div>
+              ))}
+              <p className="text-xs text-muted-foreground">Photos play 3 seconds each. Videos are trimmed to 5 seconds each, up to 10 files.</p>
+            </div>
+          )}
+        </div>
+        {/* Step 3: Generate Video */}
                   <Button
                     onClick={handleGenerateVideo}
-                    disabled={videoState === "generating"}
+                    disabled={videoState === "generating" || uploadingMedia || (mediaSource === "upload" && uploadedMedia.length === 0)}
                     className="w-full glow-violet"
                     size="sm"
                   >
@@ -1020,7 +1102,7 @@ export default function ShoppableVideo() {
                     ) : (
                       <>
                         <Play className="w-4 h-4 mr-2" />
-                        {videoState === "ready" ? "Re-render Video" : "Generate Video Preview"}
+                        {videoState === "ready" ? "Re-render Video" : "Create Shoppable Video"}
                       </>
                     )}
                   </Button>
@@ -1060,7 +1142,9 @@ export default function ShoppableVideo() {
                     />
                   </div>
 
-                  {/* Download button */}
+                              <p className="text-sm text-muted-foreground">Next step: review it, then post from the Review Queue.</p>
+            <Button className="w-full" size="lg" onClick={() => setLocation(createdDraftId ? "/review/" + createdDraftId : "/review")}>Review & Post</Button>
+            {/* Download button */}
                   <Button
                     onClick={handleDownloadVideo}
                     className="w-full bg-chart-2 hover:bg-chart-2/90 text-white"
@@ -1090,6 +1174,7 @@ export default function ShoppableVideo() {
             <div>
               <label className="text-xs text-muted-foreground mb-1.5 block font-medium">Shop Domain</label>
               <Input
+                data-testid="shopify-domain-input"
                 placeholder="yourstore.myshopify.com"
                 value={shopDomain}
                 onChange={(e) => { setShopDomain(e.target.value); setDomainError(""); }}
@@ -1116,7 +1201,7 @@ export default function ShoppableVideo() {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setConnectOpen(false)}>Cancel</Button>
-            <Button onClick={handleConnect} disabled={!shopDomain.trim()} className="glow-violet">
+            <Button data-testid="shopify-connect-submit" onClick={handleConnect} disabled={!shopDomain.trim()} className="glow-violet">
               <ExternalLink className="w-4 h-4 mr-2" />
               Connect Store via Shopify
             </Button>

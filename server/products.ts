@@ -1,34 +1,30 @@
 /**
- * Post subscription products — live Stripe Price IDs.
- *
- * Post Pro Creator      $79/mo  → price_1TxtzxIZVIhtV1T37deZmKPr
- * Post Business Suite  $179/mo  → price_1Txu4OIZVIhtV1T3N7IUyHLQ
- *
- * Env vars STRIPE_PRICE_PRO / STRIPE_PRICE_TOP_TIER override the hardcoded
- * fallbacks so IDs can be rotated without a code deploy.
+ * POST subscription products. Free = no active Stripe subscription.
+ * Starter $49/mo (env STRIPE_PRICE_PRO) · Pro $149/mo (env STRIPE_PRICE_TOP_TIER).
+ * No hardcoded fallbacks so a misconfigured account fails loudly.
  */
 export const STRIPE_PRICES = {
+  starter: {
+    priceId: process.env.STRIPE_PRICE_PRO ?? "",
+    name: "POST Starter",
+    amount: 4900,
+    interval: "month" as const,
+    tier: "starter" as const,
+  },
   pro: {
-    priceId: process.env.STRIPE_PRICE_PRO ?? "price_1TxtzxIZVIhtV1T37deZmKPr",
-    name: "Post Pro Creator",
-    amount: 7900, // $79.00 in cents
+    priceId: process.env.STRIPE_PRICE_TOP_TIER ?? "",
+    name: "POST Pro",
+    amount: 14900,
     interval: "month" as const,
     tier: "pro" as const,
-  },
-  top_tier: {
-    priceId: process.env.STRIPE_PRICE_TOP_TIER ?? "price_1Txu4OIZVIhtV1T3N7IUyHLQ",
-    name: "Post Business Suite",
-    amount: 17900, // $179.00 in cents
-    interval: "month" as const,
-    tier: "top_tier" as const,
   },
 } as const;
 
 export type StripePriceTier = keyof typeof STRIPE_PRICES;
 
 /** Reverse-lookup: given a Stripe Price ID, return the internal tier. */
-export function tierFromPriceId(priceId: string): "pro" | "top_tier" | null {
-  if (priceId === STRIPE_PRICES.pro.priceId) return "pro";
-  if (priceId === STRIPE_PRICES.top_tier.priceId) return "top_tier";
+export function tierFromPriceId(priceId: string): "starter" | "pro" | null {
+  if (priceId && priceId === STRIPE_PRICES.starter.priceId) return "starter";
+  if (priceId && priceId === STRIPE_PRICES.pro.priceId) return "pro";
   return null;
 }

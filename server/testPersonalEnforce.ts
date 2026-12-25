@@ -1,0 +1,3 @@
+import { sanitizePersonalPlan } from "./coreEnforce";
+const p:any=sanitizePersonalPlan({hook:"Search: x",lines:["a","HOOK LAB","b","c","d"],caption:"One line here. Second sentence. #food",hashtags:["#food"],cta:"Stitch your take",endPrompt:"Pinned comment",pinned:"HOOK LAB",beats:[{text:"Search: best",start:0,end:1},{text:"Egg or meat wins?",start:0.2,end:1.8},{text:"Sizzle",start:1.5,end:2.5},{text:"Stitch",start:3,end:4},{text:"Save this",start:9,end:11},{text:"Extra",start:11,end:12}],cards:[{text:"x",start:0,end:1}],reactions:[{text:"y",start:0,end:1}],targetLengthSec:26,maxShotSec:2.5});
+console.log(JSON.stringify(p));

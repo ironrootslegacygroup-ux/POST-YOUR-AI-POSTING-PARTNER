@@ -307,10 +307,6 @@ describe("video", () => {
     await expect(caller.video.approveDraft({ id: 1 })).rejects.toMatchObject({ code: "UNAUTHORIZED" });
   });
 
-  it("rejectDraft throws UNAUTHORIZED when unauthenticated", async () => {
-    const caller = appRouter.createCaller(makeCtx(null));
-    await expect(caller.video.rejectDraft({ id: 1 })).rejects.toMatchObject({ code: "UNAUTHORIZED" });
-  });
 
   it("postNow throws UNAUTHORIZED when unauthenticated", async () => {
     const caller = appRouter.createCaller(makeCtx(null));

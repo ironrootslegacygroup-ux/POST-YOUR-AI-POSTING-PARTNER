@@ -31,40 +31,65 @@ import {
   MessageSquare,
   Radio,
 } from "lucide-react";
-import { Images, HardDrive } from "lucide-react";
-import { useState } from "react";
+import { Images, HardDrive, Sparkles, Brain, Camera, Radar } from "lucide-react";
+import WelcomeOnboarding from "./WelcomeOnboarding";
+import { useEffect, useState } from "react";
+import { UpgradePrompt, parseUpgradeError, type UpgradeInfo } from "./UpgradePrompt";
 import { PostEmblem } from "@/components/PostLogo";
+import { NotificationBell } from "./NotificationBell";
+import { UploadAlerts } from "./UploadAlerts";
 
 const NAV_ITEMS = [
-  { path: "/dashboard", icon: LayoutDashboard, label: "Dashboard", tier: "starter" },
-  { path: "/upload", icon: Upload, label: "Upload Video", tier: "starter" },
-  { path: "/livestream", icon: Radio, label: "Live Stream", tier: "starter" },
-  { path: "/imagestitch", icon: Images, label: "Image to Video", tier: "starter" },
-  { path: "/review", icon: ClipboardList, label: "Review Queue", tier: "starter" },
-  { path: "/chat", icon: MessageSquare, label: "AI Chat Companion", tier: "starter" },
-  { path: "/devices", icon: HardDrive, label: "Connected Devices", tier: "starter" },
-  { path: "/social", icon: Globe, label: "Social Connections", tier: "pro" },
-  { path: "/scheduling", icon: Calendar, label: "Scheduling", tier: "pro" },
-  { path: "/analytics", icon: BarChart3, label: "Analytics", tier: "pro" },
-  { path: "/shoppable", icon: ShoppingBag, label: "Shoppable Video", tier: "top_tier" },
+  { path: "/dashboard", icon: LayoutDashboard, label: "Dashboard", tier: "free" },
+  { path: "/create", icon: Sparkles, label: "Generate Viral Clip", tier: "free" },
+  { path: "/coach", icon: Brain, label: "POST Coach", tier: "free" },
+  { path: "/capture", icon: Camera, label: "Capture", tier: "free" },
+  { path: "/review", icon: ClipboardList, label: "Review Queue", tier: "free" },
+  { path: "/social", icon: Globe, label: "Social Connections", tier: "starter" },
+  { path: "/scheduling", icon: Calendar, label: "Scheduling", tier: "starter" },
+  { path: "/analytics", icon: BarChart3, label: "Analytics", tier: "starter" },
+  { path: "/shoppable", icon: ShoppingBag, label: "Shoppable Video", tier: "pro" },
 ];
 
-const TIER_ORDER = { starter: 0, pro: 1, top_tier: 2 };
+const TIER_ORDER = { free: 0, starter: 1, pro: 2 };
+
+// Route → gated feature (mirrors server/billing.ts FEATURE_TIER).
+const ROUTE_FEATURE: Record<string, string> = {
+  "/create": "edit", "/upload": "edit", "/imagestitch": "edit", "/coach": "coach", "/capture": "capture",
+  "/chat": "chat", "/social": "social", "/scheduling": "schedule", "/analytics": "analytics", "/shoppable": "ecommerce",
+};
+const FEATURE_PLAN: Record<string, string> = { social: "starter", schedule: "starter", analytics: "starter", ecommerce: "pro" };
 
 function tierLabel(tier: string) {
   if (tier === "pro") return "Pro";
-  if (tier === "top_tier") return "Top Tier";
+  if (tier === "starter") return "Starter";
   return null;
 }
 
 export default function AppLayout({ children }: { children: React.ReactNode }) {
   const { user, isAuthenticated, loading, logout } = useAuth();
+  const { data: engineAccess } = trpc.viralityEngine.access.useQuery(undefined, { enabled: isAuthenticated, staleTime: 5 * 60_000 });
   const [location] = useLocation();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const { data: subData } = trpc.subscription.getMyTier.useQuery(undefined, { enabled: isAuthenticated });
+  const { data: brandStatus } = trpc.brand.status.useQuery(undefined, { enabled: isAuthenticated });
+  const [onboardDismissed, setOnboardDismissed] = useState(false);
+  const showOnboarding = isAuthenticated && !!brandStatus && !brandStatus.hasBrand && !onboardDismissed;
 
-  const userTier = (subData?.tier ?? "starter") as "starter" | "pro" | "top_tier";
+  const userTier = subData?.tier ?? "free";
   const userTierOrder = TIER_ORDER[userTier] ?? 0;
+  const [upgradeMsg, setUpgradeMsg] = useState<string | null>(null);
+  useEffect(() => {
+    const on = (e: Event) => setUpgradeMsg((e as CustomEvent<string>).detail);
+    window.addEventListener("post:upgrade", on);
+    return () => window.removeEventListener("post:upgrade", on);
+  }, []);
+  const routeFeature = ROUTE_FEATURE["/" + (location.split("/")[1] ?? "")];
+  const routeLocked = !!subData && !!routeFeature && !subData.features[routeFeature as keyof typeof subData.features];
+  const routeInfo: UpgradeInfo | null = routeLocked
+    ? { feature: routeFeature, tier: FEATURE_PLAN[routeFeature] ?? "starter", reason: FEATURE_PLAN[routeFeature] ? "tier" : "limit" }
+    : null;
+  const overlayInfo = parseUpgradeError(upgradeMsg ?? undefined);
 
   if (loading) {
     return (
@@ -102,6 +127,7 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
         <div className="flex items-center gap-2.5">
           <PostEmblem size={32} />
           <span className="font-heading font-bold text-lg text-sidebar-foreground tracking-tight">POST</span>
+          <div className="ml-auto"><NotificationBell testId="sidebar-notification-bell" /></div>
         </div>
         <span className="text-[10px] text-muted-foreground/70 font-medium tracking-wide pl-0.5">Your AI Posting Partner</span>
       </div>
@@ -112,20 +138,26 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
           <span className="text-xs text-muted-foreground">Current Plan</span>
           <Badge
             className={`text-xs px-2 py-0.5 ${
-              userTier === "top_tier"
+              userTier === "pro"
                 ? "bg-chart-3/20 text-chart-3 border-chart-3/30"
-                : userTier === "pro"
+                : userTier === "starter"
                 ? "bg-primary/20 text-primary border-primary/30"
                 : "bg-muted text-muted-foreground border-border"
             }`}
+            data-testid="plan-badge"
           >
-            {userTier === "top_tier" ? "Top Tier" : userTier === "pro" ? "Pro" : "Starter"}
+            {subData?.isSuperAdmin ? "Owner" : userTier === "pro" ? "Pro" : userTier === "starter" ? "Starter" : "Free"}
           </Badge>
         </div>
-        {userTier === "starter" && (
-          <Link href="/pricing" className="text-xs text-primary hover:underline mt-1 block">
-            Upgrade for more features →
-          </Link>
+        {subData?.editLimit != null && (
+          <>
+            <p data-testid="free-edits-counter" className="text-xs text-muted-foreground mt-1.5">
+              {Math.min(subData.editsUsed, subData.editLimit)} of {subData.editLimit} edits used this month
+            </p>
+            {userTier !== "pro" && <Link href="/pricing" data-testid="sidebar-upgrade-link" className="text-xs text-primary hover:underline mt-1 block">
+              Upgrade for more edits →
+            </Link>}
+          </>
         )}
       </div>
 
@@ -133,13 +165,17 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
       <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
         {NAV_ITEMS.map((item) => {
           const itemTierOrder = TIER_ORDER[item.tier as keyof typeof TIER_ORDER] ?? 0;
-          const locked = itemTierOrder > userTierOrder;
+          const comingSoon = (item as { comingSoon?: boolean }).comingSoon === true;
+          const locked = itemTierOrder > userTierOrder || (!!subData?.limitReached && !!ROUTE_FEATURE[item.path]);
           const active = location === item.path || location.startsWith(item.path + "/");
           return (
-            <Link key={item.path} href={locked ? "/pricing" : item.path}>
+            <Link key={item.path} href={comingSoon ? "#" : item.path} data-testid={`nav-${item.path.slice(1)}`}>
               <div
+                onClick={(e) => { if (comingSoon) e.preventDefault(); }}
                 className={`flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm transition-all cursor-pointer ${
-                  active
+                  comingSoon
+                    ? "text-muted-foreground/50 cursor-not-allowed"
+                    : active
                     ? "bg-primary/15 text-primary font-medium"
                     : locked
                     ? "text-muted-foreground/40 hover:text-muted-foreground/60"
@@ -148,12 +184,15 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
               >
                 <item.icon className="w-4 h-4 shrink-0" />
                 <span className="flex-1">{item.label}</span>
-                {locked && (
+                {comingSoon && (
+                  <Badge className="text-[10px] px-1.5 py-0 bg-muted/50 text-muted-foreground border-border">Coming Soon</Badge>
+                )}
+                {!comingSoon && locked && (
                   <Badge className="text-[10px] px-1.5 py-0 bg-muted/50 text-muted-foreground border-border">
-                    {tierLabel(item.tier)}
+                    {tierLabel(item.tier) ?? "Upgrade"}
                   </Badge>
                 )}
-                {active && !locked && <ChevronRight className="w-3.5 h-3.5 opacity-50" />}
+                {active && !locked && !comingSoon && <ChevronRight className="w-3.5 h-3.5 opacity-50" />}
               </div>
             </Link>
           );
@@ -166,6 +205,16 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
             }`}>
               <Shield className="w-4 h-4 shrink-0" />
               <span>Admin Panel</span>
+            </div>
+          </Link>
+        )}
+        {engineAccess?.allowed && (
+          <Link href="/engine">
+            <div className={`flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm transition-all cursor-pointer ${
+              location === "/engine" ? "bg-primary/15 text-primary font-medium" : "text-muted-foreground hover:bg-sidebar-accent"
+            }`} data-testid="nav-engine">
+              <Radar className="w-4 h-4 shrink-0" />
+              <span>Virality Engine</span>
             </div>
           </Link>
         )}
@@ -218,6 +267,9 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="flex h-screen bg-background overflow-hidden">
+      <UploadAlerts />
+      {showOnboarding && <WelcomeOnboarding onDone={() => setOnboardDismissed(true)} />}
+      {overlayInfo && <UpgradePrompt info={overlayInfo} overlay onClose={() => setUpgradeMsg(null)} />}
       {/* Desktop sidebar */}
       <div className="hidden md:flex flex-col w-64 shrink-0">
         <Sidebar />
@@ -244,9 +296,10 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
             <PostEmblem size={32} />
             <span className="font-heading font-bold text-sm tracking-tight">POST</span>
           </div>
+          <div className="ml-auto"><NotificationBell testId="mobile-notification-bell" /></div>
         </div>
         <main className="flex-1 overflow-y-auto">
-          {children}
+          {routeInfo ? <UpgradePrompt info={routeInfo} /> : children}
         </main>
       </div>
     </div>
