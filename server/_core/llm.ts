@@ -240,7 +240,7 @@ async function invokeLLMRaw(params: InvokeParams): Promise<InvokeResult> {
   if (ENV.anthropicApiKey === "") {
     throw new Error("ANTHROPIC_API_KEY is required for Post AI edits. Set ANTHROPIC_API_KEY in the server environment.");
   }
-  return invokeAnthropic(params);
+  return invokeAnthropic({ ...params, model: params.model ?? ENV.aiModel });
 }
 
 export type ModelsResponse = { models: { id: string; object: string; owned_by: string }[] };
