@@ -62,7 +62,7 @@ const FEATURES = [
   },
 ];
 
-const TIERS = [
+const TIERS = [ { name: "Free", price: "$0", period: "/month", description: "Free tier activates 90 days after official launch (not testing).", features: ["5 edits/month"], locked: ["No auto-posting", "No scheduling", "No analytics", "No shoppable video"], cta: "Coming soon", highlight: false, disabled: true, },
   {
     name: "Creator",
     price: "$79",
@@ -77,7 +77,7 @@ const TIERS = [
       "Performance analytics",
     ],
     locked: ["Shoppable video", "Shopify sync", "Product tagging"],
-    cta: "Start Creator Trial",
+    cta: "Start Creator Trial", disabled: false,
     highlight: true,
   },
   {
@@ -94,7 +94,7 @@ const TIERS = [
       "Product tagging & buy overlays",
     ],
     locked: [],
-    cta: "Start Business Trial",
+    cta: "Start Business Trial", disabled: false,
     highlight: false,
   },
 ];
@@ -295,9 +295,9 @@ export default function Home() {
             <h2 className="font-heading text-4xl font-bold mb-4">
               Simple, <span className="gradient-text">Transparent Pricing</span>
             </h2>
-            <Badge className="mb-4 bg-primary/10 text-primary border-primary/20 px-4 py-1.5">First 20 sign-ups get 30 days free</Badge><p className="text-muted-foreground text-lg">Creator $79/mo · Business $179/mo. First 20 sign-ups get 30 days free.</p>
+            <Badge className="mb-4 bg-primary/10 text-primary border-primary/20 px-4 py-1.5">First 20 sign-ups get 30 days free</Badge><p className="text-muted-foreground text-lg">Free $0 · Creator $79/mo · Business $179/mo. First 20 sign-ups get 30 days free. Free tier activates 90 days after official launch (not testing).</p>
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6 max-w-4xl mx-auto">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-6 max-w-5xl mx-auto">
             {TIERS.map((tier) => (
               <div
                 key={tier.name}
@@ -322,7 +322,7 @@ export default function Home() {
                 </div>
                 <Button
                   className={`w-full mb-6 ${tier.highlight ? "glow-violet" : ""}`}
-                  variant={tier.highlight ? "default" : "outline"}
+                  variant={tier.highlight ? "default" : "outline"} disabled={tier.disabled}
                   onClick={handleGetStarted}
                 >
                   {tier.cta}
