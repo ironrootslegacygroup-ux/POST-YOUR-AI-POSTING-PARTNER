@@ -32,6 +32,16 @@ import { ENV } from "./_core/env";
 
 let _db: ReturnType<typeof drizzle> | null = null;
 
+const _rawDatabaseUrl = process.env.DATABASE_URL?.trim();
+const _isPlaceholderDatabaseUrl =
+  !_rawDatabaseUrl ||
+  /placeholder|your[_-]?password|\[.*password.*\]|<[^>]*>|xxxx/i.test(_rawDatabaseUrl) ||
+  !/^postgres(ql)?:\/\//i.test(_rawDatabaseUrl);
+if (_isPlaceholderDatabaseUrl && process.env.DB_PASSWORD) {
+  const DB_PASSWORD = process.env.DB_PASSWORD;
+  process.env.DATABASE_URL = `postgresql://postgres.gkyomnkgzokkeqkwykel:${encodeURIComponent(DB_PASSWORD)}@aws-0-us-east-2.pooler.supabase.com:5432/postgres`;
+}
+
 export async function getDb() {
   if (!_db && process.env.DATABASE_URL) {
     try {
