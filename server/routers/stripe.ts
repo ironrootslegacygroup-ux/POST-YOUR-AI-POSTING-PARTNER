@@ -8,7 +8,7 @@ import { isSuperAdmin } from "../_core/security";
 import { getAccess, syncSubscription } from "../billing";
 import { getDb } from "../db";
 import { users } from "../../drizzle/schema";
-import { eq } from "drizzle-orm";
+import { count, eq } from "drizzle-orm";
 import { ENV } from "../_core/env";
 
 export const stripeRouter = router({
@@ -44,8 +44,8 @@ export const stripeRouter = router({
         stripeCustomerId = rows[0]?.stripeCustomerId ?? undefined;
       }
 
-      const sessionParams: Parameters<typeof stripe.checkout.sessions.create>[0] = {
-        mode: "subscription",
+      const dbForTrial = await getDb(); const [{ value: totalUsers }] = dbForTrial ? await dbForTrial.select({ value: count() }).from(users) : [{ value: Number.MAX_SAFE_INTEGER }]; const sessionParams: Parameters<typeof stripe.checkout.sessions.create>[0] = {
+        mode: "subscription", ...(totalUsers <= 25 ? { subscription_data: { trial_period_days: 30 } } : {}),
         line_items: [{ price: priceConfig.priceId, quantity: 1 }],
         success_url: `${origin}/pricing?upgrade=success&session_id={CHECKOUT_SESSION_ID}`,
         cancel_url: `${origin}/pricing?upgrade=cancelled`,
