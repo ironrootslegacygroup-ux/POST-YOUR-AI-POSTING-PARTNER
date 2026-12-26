@@ -99,7 +99,7 @@ export async function classifyIntent(msg: string, history: { role: string; conte
     return { intent: "clarify", question: `Want me to write a post about ${msg.trim().replace(/[.!]+$/, "")}, or give you advice on it?` };
   }
   try {
-    const res = await invokeLLM({
+    const res = await invokeLLM({ model: "claude-haiku-4-5",
       messages: [
         { role: "system", content: `Classify what a social-media creator wants from their content coach. Output ONLY JSON.
 - "copy": they want a piece of content produced (a caption, hook, script, post) — uses words like write/make/create/generate, OR describes a specific piece of content they want (e.g. "a reel about our new brisket special").
@@ -240,7 +240,7 @@ export const chatRouter = router({
         // 2) Respond in that mode only.
         const systemPrompt = await buildSystemPrompt(ctx.user.id, intent);
         const ask = async (extra = "") => {
-          const response = await invokeLLM({
+          const response = await invokeLLM({ model: "claude-haiku-4-5",
             messages: [{ role: "system" as const, content: systemPrompt + extra }, ...history, { role: "user", content: input.message }],
             maxTokens: intent === "copy" ? 1200 : 450,
           });
