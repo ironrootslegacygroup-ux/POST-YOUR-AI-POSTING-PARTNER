@@ -1,20 +1,21 @@
 /**
  * POST subscription products. Free = no active Stripe subscription.
- * Starter $49/mo (env STRIPE_PRICE_PRO) · Pro $149/mo (env STRIPE_PRICE_TOP_TIER).
+ * Creator $79/mo (env STRIPE_PRICE_PRO) · Business $179/mo (env STRIPE_PRICE_TOP_TIER).
+ * First 20 sign-ups get 30 days free (see stripe router checkout trial logic).
  * No hardcoded fallbacks so a misconfigured account fails loudly.
  */
 export const STRIPE_PRICES = {
   starter: {
     priceId: process.env.STRIPE_PRICE_PRO ?? "",
-    name: "POST Starter",
-    amount: 4900,
+    name: "Creator",
+    amount: 7900,
     interval: "month" as const,
     tier: "starter" as const,
   },
   pro: {
     priceId: process.env.STRIPE_PRICE_TOP_TIER ?? "",
-    name: "POST Pro",
-    amount: 14900,
+    name: "Business",
+    amount: 17900,
     interval: "month" as const,
     tier: "pro" as const,
   },
