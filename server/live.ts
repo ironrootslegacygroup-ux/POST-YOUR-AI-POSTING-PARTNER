@@ -217,7 +217,7 @@ export async function resumeSource(sourceId: number) {
 }
 
 export async function openSession(src: CaptureSource): Promise<CaptureSession> {
-  const r = await (await db()).insert(captureSessions).values({ userId: src.userId, sourceId: src.id, mode: src.mode, status: "recording", data: emptyData() as never });
+  const r = await (await db()).insert(captureSessions).values({ userId: src.userId, sourceId: src.id, mode: src.mode, status: "recording", data: emptyData() as never }).returning({ insertId: captureSessions.id });
   const id = (r as unknown as [{ insertId: number }])[0].insertId;
   fs.mkdirSync(dirOf(id), { recursive: true });
   return (await getSession(id))!;

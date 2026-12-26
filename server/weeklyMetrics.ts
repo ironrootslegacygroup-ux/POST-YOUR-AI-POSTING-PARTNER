@@ -24,8 +24,8 @@ export async function saveReport(kind: "weekly_metrics" | "daily_niche", summary
 export async function latestReports(): Promise<{ kind: string; summary: unknown; createdAt: number }[]> {
   const db = await getDb();
   if (!db) return [];
-  const [rows] = (await db.execute(sql`select kind, summary, createdAt from engine_reports where id in (select max(id) from engine_reports group by kind)`)) as unknown as [{ kind: string; summary: string; createdAt: Date }[]];
-  return rows.map((r) => ({ kind: r.kind, summary: JSON.parse(r.summary), createdAt: new Date(r.createdAt).getTime() }));
+  const { rows } = (await db.execute(sql`select kind, summary, "createdAt" from engine_reports where id in (select max(id) from engine_reports group by kind)`)) as unknown as { rows: { kind: string; summary: unknown; createdAt: Date }[] };
+  return rows.map((r) => ({ kind: r.kind, summary: (typeof r.summary === "string" ? JSON.parse(r.summary) : r.summary), createdAt: new Date(r.createdAt).getTime() }));
 }
 
 type RuleStat = { id: number; rule: string; samples: number; lift: number | null; verdict: "strong" | "weak" | "neutral" | "insufficient" };
