@@ -12,7 +12,7 @@ export const trpc = createTRPCReact<AppRouter>();
 export const trpcClient = createTRPCClient<AppRouter>({
   links: [
     httpBatchLink({
-      url: "/api/trpc",
+      url: `${import.meta.env.BASE_URL}api/trpc`,
       transformer: superjson,
       fetch(url, options) {
         return fetch(url, { ...options, credentials: "include" });
@@ -20,3 +20,5 @@ export const trpcClient = createTRPCClient<AppRouter>({
     }),
   ],
 });
+
+export type RouterOutputs = import("@trpc/server").inferRouterOutputs<AppRouter>;

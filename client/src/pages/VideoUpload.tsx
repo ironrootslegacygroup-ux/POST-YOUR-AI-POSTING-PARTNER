@@ -45,7 +45,7 @@ function uploadViaProxy(
 
     const xhr = new XMLHttpRequest();
     xhr.timeout = 30 * 60 * 1000;
-    xhr.open("POST", "/api/upload-proxy", true);
+    xhr.open("POST", `${import.meta.env.BASE_URL}api/upload-proxy`, true);
 
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable) onProgress(Math.round((e.loaded / e.total) * 100));

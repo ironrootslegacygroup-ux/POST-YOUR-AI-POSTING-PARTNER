@@ -1,5 +1,11 @@
 @import "tailwindcss";
 @import "tw-animate-css";
+@font-face { font-family: "Post-anton"; src: url("/fonts/anton.ttf") format("truetype"); font-display: swap; }
+@font-face { font-family: "Post-bebas-neue"; src: url("/fonts/bebas-neue.ttf") format("truetype"); font-display: swap; }
+@font-face { font-family: "Post-montserrat"; src: url("/fonts/montserrat.ttf") format("truetype"); font-display: swap; }
+@font-face { font-family: "Post-poppins"; src: url("/fonts/poppins.ttf") format("truetype"); font-display: swap; }
+@font-face { font-family: "Post-oswald"; src: url("/fonts/oswald.ttf") format("truetype"); font-display: swap; }
+@font-face { font-family: "Post-permanent-marker"; src: url("/fonts/permanent-marker.ttf") format("truetype"); font-display: swap; }
 
 @custom-variant dark (&:is(.dark *));
 

@@ -58,28 +58,30 @@ const validatePayload = (input: NotificationPayload): NotificationPayload => {
 };
 
 /**
- * Dispatches a project-owner notification through the Manus Notification Service.
- * Returns `true` if the request was accepted, `false` when the upstream service
- * cannot be reached (callers can fall back to email/slack). Validation errors
- * bubble up as TRPC errors so callers can fix the payload.
+ * Optional project-owner notification. NEVER throws: missing config (BUILT_IN_FORGE_API_URL /
+ * BUILT_IN_FORGE_API_KEY), a bad payload or a network error only logs a warning and returns false,
+ * so it can never block or roll back a post.
  */
 export async function notifyOwner(
   payload: NotificationPayload
 ): Promise<boolean> {
+  try {
+    return await sendOwnerNotification(payload);
+  } catch (error) {
+    console.warn("[Notification] Skipped:", error instanceof Error ? error.message : error);
+    return false;
+  }
+}
+
+let warnedMissing = false;
+
+async function sendOwnerNotification(payload: NotificationPayload): Promise<boolean> {
   const { title, content } = validatePayload(payload);
 
-  if (!ENV.forgeApiUrl) {
-    throw new TRPCError({
-      code: "INTERNAL_SERVER_ERROR",
-      message: "Notification service URL is not configured.",
-    });
-  }
-
-  if (!ENV.forgeApiKey) {
-    throw new TRPCError({
-      code: "INTERNAL_SERVER_ERROR",
-      message: "Notification service API key is not configured.",
-    });
+  if (!ENV.forgeApiUrl || !ENV.forgeApiKey) {
+    if (!warnedMissing) console.warn("[Notification] Owner notification service not configured — skipping (posting continues).");
+    warnedMissing = true;
+    return false;
   }
 
   const endpoint = buildEndpointUrl(ENV.forgeApiUrl);

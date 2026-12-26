@@ -85,7 +85,7 @@ export default function Dashboard() {
                 </Button>
               </Link>
             )}
-            <Link href="/upload">
+            <Link href="/create">
               <Button size="sm" className="glow-violet">
                 <Upload className="w-4 h-4 mr-2" />
                 New Video
@@ -103,7 +103,7 @@ export default function Dashboard() {
         </div>
 
         {/* Engagement totals */}
-        {subData?.tier !== "starter" && (
+        {subData?.features.analytics && (
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
             <StatCard label="Total Views" value={(analytics?.totals.views ?? 0).toLocaleString()} icon={TrendingUp} color="oklch(0.60 0.22 290)" />
             <StatCard label="Total Likes" value={(analytics?.totals.likes ?? 0).toLocaleString()} icon={CheckCircle2} color="oklch(0.60 0.20 340)" />
@@ -114,7 +114,7 @@ export default function Dashboard() {
 
         {/* Quick actions */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-8">
-          <Link href="/upload">
+          <Link href="/create">
             <Card className="bg-card border-border hover:border-primary/40 transition-colors cursor-pointer group">
               <CardContent className="p-5 flex items-center gap-4">
                 <div className="w-10 h-10 rounded-lg bg-primary/10 flex items-center justify-center group-hover:bg-primary/20 transition-colors">
@@ -181,7 +181,7 @@ export default function Dashboard() {
               <div className="text-center py-10">
                 <Video className="w-10 h-10 text-muted-foreground/30 mx-auto mb-3" />
                 <p className="text-sm text-muted-foreground">No drafts yet</p>
-                <Link href="/upload">
+                <Link href="/create">
                   <Button size="sm" className="mt-3 glow-violet">
                     <Upload className="w-4 h-4 mr-2" />
                     Upload your first video

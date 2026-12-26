@@ -1,0 +1,13 @@
+ALTER TABLE `competitor_media_metrics` ADD `engagementScore` int;
+ALTER TABLE `competitor_media_metrics` ADD `accountMedianEngagement` int;
+ALTER TABLE `competitor_media_metrics` ADD `nicheMedianEngagement` int;
+ALTER TABLE `competitor_media_metrics` ADD `accountMultiplierX100` int;
+ALTER TABLE `competitor_media_metrics` ADD `nicheMultiplierX100` int;
+ALTER TABLE `competitor_media_metrics` ADD `isOutlier` boolean DEFAULT false NOT NULL;
+ALTER TABLE `competitor_media_metrics` ADD `isStrong` boolean DEFAULT false NOT NULL;
+ALTER TABLE `niche_competitor_accounts` ADD `trackingTier` enum("daily","weekly","monthly") DEFAULT "daily" NOT NULL;
+ALTER TABLE `niche_competitor_accounts` ADD `outlierCount` int DEFAULT 0 NOT NULL;
+ALTER TABLE `niche_competitor_accounts` ADD `repeatStrongCount` int DEFAULT 0 NOT NULL;
+ALTER TABLE `niche_competitor_accounts` ADD `promotedAt` timestamp;
+CREATE TABLE `eyes_extractions` (`id` int AUTO_INCREMENT PRIMARY KEY, `mediaMetricId` int, `nicheId` int, `accountHandle` varchar(120) NOT NULL, `permalink` varchar(500), `status` enum("gated","pending","completed","failed") DEFAULT "gated" NOT NULL, `hookFirst3s` text, `pacing` text, `captions` text, `payoff` text, `editingMechanics` json, `model` varchar(80), `error` text, `layer` varchar(32) DEFAULT "testing" NOT NULL, `createdAt` timestamp DEFAULT (now()) NOT NULL, `updatedAt` timestamp DEFAULT (now()) ON UPDATE CURRENT_TIMESTAMP NOT NULL);
+CREATE TABLE `profile_pattern_rollups` (`id` int AUTO_INCREMENT PRIMARY KEY, `nicheId` int, `accountHandle` varchar(120) NOT NULL, `periodKind` enum("weekly","monthly") NOT NULL, `periodKey` varchar(16) NOT NULL, `mediaCount` int DEFAULT 0 NOT NULL, `outlierCount` int DEFAULT 0 NOT NULL, `strongCount` int DEFAULT 0 NOT NULL, `avgLikes` int, `avgComments` int, `medianEngagement` int, `followers` int, `topPermalink` varchar(500), `pattern` json, `layer` varchar(32) DEFAULT "testing" NOT NULL, `createdAt` timestamp DEFAULT (now()) NOT NULL);

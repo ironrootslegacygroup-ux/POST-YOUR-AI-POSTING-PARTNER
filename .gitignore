@@ -112,3 +112,22 @@ temp/
 # Manus version file (auto-generated, not part of source)
 client/public/__manus__/version.json
 .project-config.json
+
+# Local media, database and temp files (never commit)
+.data/
+
+# GitHub prep: secrets and runtime media
+.env
+.env.*
+!.env.example
+.data/
+media/
+secrets/
+backups/
+*.pem
+*.key
+*.p12
+*.pfx
+.qa_token
+.free_token
+*_token

@@ -1,3 +1,4 @@
+import { getAccess } from "./billing";
 /**
  * Real multi-platform social OAuth server.
  *
@@ -16,13 +17,21 @@
  *   X/Twitter → https://developer.twitter.com
  *   LinkedIn  → https://www.linkedin.com/developers
  *
- * Required callback URLs to register in each platform's developer console:
- *   https://ai-videopst-jjxu76hj.manus.space/api/social/callback/tiktok
- *   https://ai-videopst-jjxu76hj.manus.space/api/social/callback/instagram
- *   https://ai-videopst-jjxu76hj.manus.space/api/social/callback/facebook
- *   https://ai-videopst-jjxu76hj.manus.space/api/social/callback/youtube
- *   https://ai-videopst-jjxu76hj.manus.space/api/social/callback/twitter
- *   https://ai-videopst-jjxu76hj.manus.space/api/social/callback/linkedin
+ * Required callback URLs to register in each platform's developer console
+ * (these are built at runtime from ENV.appBaseUrl — keep them in sync with it):
+ *   https://video-social-sync-1.preview.emergentagent.com/api/social/callback/tiktok
+ *   https://video-social-sync-1.preview.emergentagent.com/api/social/callback/instagram
+ *   https://video-social-sync-1.preview.emergentagent.com/api/social/callback/facebook
+ *   https://video-social-sync-1.preview.emergentagent.com/api/social/callback/youtube
+ *   https://video-social-sync-1.preview.emergentagent.com/api/social/callback/twitter
+ *   https://video-social-sync-1.preview.emergentagent.com/api/social/callback/linkedin
+ *
+ * Credentials are read from environment variables (see server/_core/env.ts):
+ *   TikTok            → TIKTOK_CLIENT_KEY / TIKTOK_CLIENT_SECRET
+ *   Instagram + FB    → META_APP_ID / META_APP_SECRET  (or FACEBOOK_APP_ID / FACEBOOK_APP_SECRET)
+ *   YouTube           → GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET
+ *   X/Twitter         → TWITTER_CLIENT_ID / TWITTER_CLIENT_SECRET
+ *   LinkedIn          → LINKEDIN_CLIENT_ID / LINKEDIN_CLIENT_SECRET
  */
 
 import type { Express, Request, Response } from "express";
@@ -49,7 +58,29 @@ type TokenResult = {
   expiresInSeconds?: number;
   accountHandle?: string;
   accountName?: string;
+  externalId?: string;
+  // Meta: every IG business account the user granted (one connection each).
+  accounts?: { externalId: string; pageId: string; accountHandle?: string; accountName?: string }[];
+  noPages?: boolean; // Facebook: the user shared no Page
+  noInstagram?: boolean; // Instagram: no shared Page has a linked Instagram professional account
 };
+
+/** Meta: swap the short-lived user token for a long-lived one (falls back to the short token). */
+async function metaLongLivedToken(shortToken: string): Promise<{ accessToken: string; expiresIn?: number }> {
+  try {
+    const url = new URL("https://graph.facebook.com/v19.0/oauth/access_token");
+    url.searchParams.set("grant_type", "fb_exchange_token");
+    url.searchParams.set("client_id", ENV.facebookAppId);
+    url.searchParams.set("client_secret", ENV.facebookAppSecret);
+    url.searchParams.set("fb_exchange_token", shortToken);
+    const r = await fetch(url.toString());
+    if (r.ok) {
+      const d = (await r.json()) as { access_token?: string; expires_in?: number };
+      if (d.access_token) return { accessToken: d.access_token, expiresIn: d.expires_in };
+    }
+  } catch { /* use short token */ }
+  return { accessToken: shortToken };
+}
 
 const BASE_URL = ENV.appBaseUrl;
 
@@ -57,7 +88,7 @@ const PLATFORM_CONFIGS: Record<string, PlatformConfig> = {
   tiktok: {
     authUrl: "https://www.tiktok.com/v2/auth/authorize",
     tokenUrl: "https://open.tiktokapis.com/v2/oauth/token/",
-    scopes: "user.info.basic,video.upload,video.publish",
+    scopes: "user.info.basic,video.upload,video.publish,video.list",
     clientId: () => ENV.tiktokClientKey,
     clientSecret: () => ENV.tiktokClientSecret,
     async parseTokenResponse(data) {
@@ -67,17 +98,19 @@ const PLATFORM_CONFIGS: Record<string, PlatformConfig> = {
       // Fetch user info
       let handle: string | undefined;
       let name: string | undefined;
+      let openId: string | undefined;
       try {
         const r = await fetch("https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name,username", {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (r.ok) {
-          const u = (await r.json()) as { data?: { user?: { display_name?: string; username?: string } } };
+          const u = (await r.json()) as { data?: { user?: { open_id?: string; display_name?: string; username?: string } } };
+          openId = u.data?.user?.open_id;
           handle = u.data?.user?.username ? `@${u.data.user.username}` : undefined;
           name = u.data?.user?.display_name;
         }
       } catch { /* non-fatal */ }
-      return { accessToken: token, refreshToken: refresh, expiresInSeconds: expiresIn, accountHandle: handle, accountName: name };
+      return { accessToken: token, refreshToken: refresh, expiresInSeconds: expiresIn, accountHandle: handle, accountName: name, externalId: openId };
     },
   },
 
@@ -85,73 +118,62 @@ const PLATFORM_CONFIGS: Record<string, PlatformConfig> = {
     // Instagram uses Facebook's OAuth + Graph API
     authUrl: "https://www.facebook.com/v19.0/dialog/oauth",
     tokenUrl: "https://graph.facebook.com/v19.0/oauth/access_token",
-    scopes: "instagram_basic,instagram_content_publish,pages_show_list,pages_read_engagement",
+    scopes: "instagram_basic,instagram_content_publish,instagram_manage_insights,pages_show_list,pages_read_engagement",
     clientId: () => ENV.facebookAppId,
     clientSecret: () => ENV.facebookAppSecret,
     async parseTokenResponse(data, baseUrl) {
-      const shortToken = data.access_token as string;
-      // Exchange for long-lived token
-      let accessToken = shortToken;
-      let expiresIn: number | undefined;
+      const { accessToken, expiresIn } = await metaLongLivedToken(data.access_token as string);
+      // Every Page the user granted may own an IG professional account — keep each one.
+      const accounts: NonNullable<TokenResult["accounts"]> = [];
       try {
-        const url = new URL("https://graph.facebook.com/v19.0/oauth/access_token");
-        url.searchParams.set("grant_type", "fb_exchange_token");
-        url.searchParams.set("client_id", ENV.facebookAppId);
-        url.searchParams.set("client_secret", ENV.facebookAppSecret);
-        url.searchParams.set("fb_exchange_token", shortToken);
-        const r = await fetch(url.toString());
+        const r = await fetch(`https://graph.facebook.com/v19.0/me/accounts?fields=id,name,access_token,instagram_business_account{id,username,name}&access_token=${accessToken}`);
         if (r.ok) {
-          const d = (await r.json()) as { access_token?: string; expires_in?: number };
-          if (d.access_token) { accessToken = d.access_token; expiresIn = d.expires_in; }
-        }
-      } catch { /* use short token */ }
-      // Get Instagram account info
-      let handle: string | undefined;
-      let name: string | undefined;
-      try {
-        const r = await fetch(`https://graph.facebook.com/v19.0/me/accounts?access_token=${accessToken}`);
-        if (r.ok) {
-          const pages = (await r.json()) as { data?: { id: string; name: string; access_token: string }[] };
-          const page = pages.data?.[0];
-          if (page) {
-            const igR = await fetch(`https://graph.facebook.com/v19.0/${page.id}?fields=instagram_business_account&access_token=${page.access_token}`);
-            if (igR.ok) {
-              const igData = (await igR.json()) as { instagram_business_account?: { id: string } };
-              if (igData.instagram_business_account) {
-                const profileR = await fetch(`https://graph.facebook.com/v19.0/${igData.instagram_business_account.id}?fields=username,name&access_token=${page.access_token}`);
-                if (profileR.ok) {
-                  const profile = (await profileR.json()) as { username?: string; name?: string };
-                  handle = profile.username ? `@${profile.username}` : undefined;
-                  name = profile.name;
-                }
-              }
-            }
+          const pages = (await r.json()) as { data?: { id: string; name: string; instagram_business_account?: { id: string; username?: string; name?: string } }[] };
+          for (const page of pages.data ?? []) {
+            const ig = page.instagram_business_account;
+            if (!ig?.id) { console.warn(`[SocialOAuth] instagram: Page ${page.id} has no linked Instagram professional account`); continue; }
+            accounts.push({ externalId: ig.id, pageId: page.id, accountHandle: ig.username ? `@${ig.username}` : undefined, accountName: ig.name ?? page.name });
           }
-        }
-      } catch { /* non-fatal */ }
-      return { accessToken, expiresInSeconds: expiresIn, accountHandle: handle, accountName: name };
+          if (!pages.data?.length) console.warn("[SocialOAuth] instagram: /me/accounts returned no Pages");
+        } else console.warn("[SocialOAuth] instagram /me/accounts failed:", r.status, (await r.text()).slice(0, 300));
+      } catch (e) { console.warn("[SocialOAuth] instagram /me/accounts error:", e); }
+      return { accessToken, expiresInSeconds: expiresIn, accountHandle: accounts[0]?.accountHandle, accountName: accounts[0]?.accountName, accounts, noInstagram: accounts.length === 0 };
     },
   },
 
   facebook: {
     authUrl: "https://www.facebook.com/v19.0/dialog/oauth",
     tokenUrl: "https://graph.facebook.com/v19.0/oauth/access_token",
-    scopes: "pages_show_list,pages_read_engagement,pages_manage_posts,publish_video",
+    scopes: "pages_show_list,pages_read_engagement,pages_manage_posts,business_management",
     clientId: () => ENV.facebookAppId,
     clientSecret: () => ENV.facebookAppSecret,
     async parseTokenResponse(data) {
-      const token = data.access_token as string;
-      let handle: string | undefined;
+      const { accessToken, expiresIn } = await metaLongLivedToken(data.access_token as string);
       let name: string | undefined;
       try {
-        const r = await fetch(`https://graph.facebook.com/v19.0/me?fields=name,link&access_token=${token}`);
-        if (r.ok) {
-          const u = (await r.json()) as { name?: string; link?: string };
-          name = u.name;
-          handle = u.link;
-        }
+        const r = await fetch(`https://graph.facebook.com/v19.0/me?fields=name&access_token=${accessToken}`);
+        if (r.ok) name = ((await r.json()) as { name?: string }).name;
       } catch { /* non-fatal */ }
-      return { accessToken: token, accountHandle: handle, accountName: name };
+      // Every Page the user shared becomes its own connection (posting goes to the Page).
+      const accounts: NonNullable<TokenResult["accounts"]> = [];
+      try {
+        const r = await fetch(`https://graph.facebook.com/v19.0/me/accounts?fields=id,name&access_token=${accessToken}`);
+        if (r.ok) {
+          const pages = (await r.json()) as { data?: { id: string; name: string }[] };
+          for (const page of pages.data ?? []) accounts.push({ externalId: page.id, pageId: page.id, accountName: page.name });
+        } else console.warn("[SocialOAuth] facebook /me/accounts failed: status=" + r.status);
+      } catch (e) { console.warn("[SocialOAuth] facebook /me/accounts error:", e); }
+        if (accounts.length === 0) {
+          try {
+            const bizRes = await fetch("https://graph.facebook.com/v21.0/me/businesses?fields=id,name,owned_pages{id,name},client_pages{id,name}&access_token=" + encodeURIComponent(accessToken));
+            const biz = (await bizRes.json()) as any;
+            if (!bizRes.ok || biz.error) console.warn("[SocialOAuth] facebook /me/businesses failed: status=" + bizRes.status + " code=" + (biz.error?.code ?? "unknown") + " subcode=" + (biz.error?.error_subcode ?? ""));
+            for (const b of biz.data ?? []) for (const page of [...(b.owned_pages?.data ?? []), ...(b.client_pages?.data ?? [])]) if (page?.id && !accounts.some((a) => a.externalId === page.id)) accounts.push({ externalId: page.id, pageId: page.id, accountName: page.name });
+            console.log("[SocialOAuth] facebook businesses fallback pages=" + accounts.length);
+          } catch (e) { console.warn("[SocialOAuth] facebook /me/businesses error:", e instanceof Error ? e.message : "unknown"); }
+        }
+        console.log("[SocialOAuth] facebook pages returned=" + accounts.length);
+        return { accessToken, expiresInSeconds: expiresIn, accountName: name, accounts, noPages: accounts.length === 0 };
     },
   },
 
@@ -237,16 +259,35 @@ const PLATFORM_CONFIGS: Record<string, PlatformConfig> = {
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
+// Facebook Login for Business: permissions come from the Meta configuration, so send config_id instead of scope.
+function setScopeOrConfig(url: URL, platform: string, scopes: string) {
+  // Facebook: classic scope flow. The FLB config_id dialog offered only the personal profile (all current/future Pages) and /me/accounts returned no Page, so do not send config_id for facebook. Instagram keeps config_id.
+  const configId = ""; // IG classic scope flow so instagram_manage_insights in scopes is actually requested; FLB config_id overrides scope and dropped it
+  if (configId) url.searchParams.set("config_id", configId);
+  else url.searchParams.set("scope", scopes);
+}
+
+
 function isPlatformConfigured(platform: string): boolean {
   const cfg = PLATFORM_CONFIGS[platform];
   if (!cfg) return false;
   return !!cfg.clientId() && !!cfg.clientSecret();
 }
 
+/**
+ * Platforms disabled in the UI/routes because no developer keys exist yet.
+ * These are surfaced as "coming soon" (never as errors).
+ */
+export const COMING_SOON_PLATFORMS = new Set<string>(["youtube", "twitter", "linkedin"]);
+
 /** Returns the configured status of all platforms (no secrets exposed). */
-export function getSocialPlatformStatus(): Record<string, { configured: boolean }> {
+export function getSocialPlatformStatus(): Record<string, { configured: boolean; comingSoon: boolean }> {
   return Object.fromEntries(
-    Object.keys(PLATFORM_CONFIGS).map((p) => [p, { configured: isPlatformConfigured(p) }])
+    Object.keys(PLATFORM_CONFIGS).map((p) => {
+      const comingSoon = COMING_SOON_PLATFORMS.has(p);
+      // A "coming soon" platform is never presented as connectable.
+      return [p, { configured: isPlatformConfigured(p) && !comingSoon, comingSoon }];
+    })
   );
 }
 
@@ -265,8 +306,12 @@ export function registerSocialOAuthRoutes(app: Express): void {
     const platform = req.params.platform?.toLowerCase();
     const cfg = PLATFORM_CONFIGS[platform];
     if (!cfg) return res.status(400).json({ error: `Unknown platform: ${platform}` });
+    if (COMING_SOON_PLATFORMS.has(platform)) {
+      return res.json({ error: "coming_soon", comingSoon: true });
+    }
     const user = await sdk.authenticateRequest(req).catch(() => null);
     if (!user) return res.status(401).json({ error: "auth_required" });
+    if (!(await getAccess(user)).features.social) return res.status(403).json({ error: "upgrade_required" });
     if (!isPlatformConfigured(platform)) return res.status(400).json({ error: "not_configured" });
     const nonce = crypto.randomBytes(16).toString("hex");
     const statePayload = `${user.id}:${platform}:${nonce}`;
@@ -276,10 +321,15 @@ export function registerSocialOAuthRoutes(app: Express): void {
     const authUrl = new URL(cfg.authUrl);
     authUrl.searchParams.set("client_id", cfg.clientId());
     authUrl.searchParams.set("redirect_uri", callbackUrl);
-    authUrl.searchParams.set("scope", cfg.scopes);
+    setScopeOrConfig(authUrl, platform, cfg.scopes);
     authUrl.searchParams.set("response_type", "code");
     authUrl.searchParams.set("state", state);
     if (platform === "youtube") { authUrl.searchParams.set("access_type", "offline"); authUrl.searchParams.set("prompt", "consent"); }
+    // "Add Account": force the platform to let the user pick/sign into another account.
+    if (req.query.add === "1") {
+      if (platform === "tiktok") authUrl.searchParams.set("disable_auto_auth", "1");
+      if (platform === "instagram" || platform === "facebook") authUrl.searchParams.set("auth_type", "rerequest");
+    }
     if (platform === "twitter") {
       const verifier = crypto.randomBytes(32).toString("base64url");
       const challenge = crypto.createHash("sha256").update(verifier).digest("base64url");
@@ -297,12 +347,16 @@ export function registerSocialOAuthRoutes(app: Express): void {
     if (!cfg) {
       return res.status(400).json({ error: `Unknown platform: ${platform}` });
     }
+    if (COMING_SOON_PLATFORMS.has(platform)) {
+      return res.redirect(`/social?error=coming_soon&platform=${platform}`);
+    }
 
     // Authenticate the user from the session cookie
     const user = await sdk.authenticateRequest(req).catch(() => null);
     if (!user) {
       return res.redirect(`/social?error=auth_required&platform=${platform}`);
     }
+    if (!(await getAccess(user)).features.social) return res.redirect("/pricing?upgrade=required");
 
     if (!isPlatformConfigured(platform)) {
       return res.redirect(`/social?error=not_configured&platform=${platform}`);
@@ -322,7 +376,7 @@ export function registerSocialOAuthRoutes(app: Express): void {
     const authUrl = new URL(cfg.authUrl);
     authUrl.searchParams.set("client_id", cfg.clientId());
     authUrl.searchParams.set("redirect_uri", callbackUrl);
-    authUrl.searchParams.set("scope", cfg.scopes);
+    setScopeOrConfig(authUrl, platform, cfg.scopes);
     authUrl.searchParams.set("response_type", "code");
     authUrl.searchParams.set("state", state);
 
@@ -341,6 +395,8 @@ export function registerSocialOAuthRoutes(app: Express): void {
       authUrl.searchParams.set("code_challenge", challenge);
       authUrl.searchParams.set("code_challenge_method", "S256");
     }
+
+    if (platform === "facebook") authUrl.searchParams.set("auth_type", "rerequest");
 
     return res.redirect(authUrl.toString());
   });
@@ -427,7 +483,7 @@ export function registerSocialOAuthRoutes(app: Express): void {
       const tokenResp = await fetch(cfg.tokenUrl, { method: "POST", headers, body });
       const tokenText = await tokenResp.text();
       if (!tokenResp.ok) {
-        console.error(`[SocialOAuth] Token exchange failed for ${platform}:`, tokenText);
+        try { const e = JSON.parse(tokenText)?.error; console.error("[SocialOAuth] Token exchange failed for " + platform + ": status=" + tokenResp.status + " code=" + (e?.code ?? "unknown") + " subcode=" + (e?.error_subcode ?? "") + " type=" + (e?.type ?? "")); } catch { console.error("[SocialOAuth] Token exchange failed for " + platform + ": status=" + tokenResp.status); }
         return res.redirect(`/social?error=token_exchange_failed&platform=${platform}`);
       }
       tokenData = JSON.parse(tokenText) as Record<string, unknown>;
@@ -446,20 +502,19 @@ export function registerSocialOAuthRoutes(app: Express): void {
     }
 
     // Store in DB
+    if (platform === "facebook" && result.noPages) return res.redirect(`/social?error=no_page&platform=facebook`);
+    // Never save an Instagram connection without its account ID (it can't post or read insights).
+    if (platform === "instagram" && result.noInstagram) return res.redirect(`/social?error=no_instagram&platform=instagram`);
     try {
       const expiresAt = result.expiresInSeconds
         ? new Date(Date.now() + result.expiresInSeconds * 1000)
         : undefined;
-      await upsertSocialConnection({
-        userId,
-        platform: platform as "tiktok",
-        accessToken: result.accessToken,
-        refreshToken: result.refreshToken,
-        tokenExpiresAt: expiresAt,
-        accountHandle: result.accountHandle,
-        accountName: result.accountName,
-        isActive: true,
-      });
+      const base = { userId, platform: platform as "tiktok", accessToken: result.accessToken, refreshToken: result.refreshToken, tokenExpiresAt: expiresAt, isActive: true };
+      if (result.accounts?.length) {
+        for (const acc of result.accounts) await upsertSocialConnection({ ...base, ...acc });
+      } else {
+        await upsertSocialConnection({ ...base, accountHandle: result.accountHandle, accountName: result.accountName, externalId: result.externalId });
+      }
     } catch (err) {
       console.error(`[SocialOAuth] DB write error for ${platform}:`, err);
       return res.redirect(`/social?error=db_error&platform=${platform}`);
@@ -470,6 +525,8 @@ export function registerSocialOAuthRoutes(app: Express): void {
       res.setHeader("Set-Cookie", "_tw_pkce=; Path=/; HttpOnly; Max-Age=0");
     }
 
+    // Profile Scan (step 1): build personal profile on connect, without blocking redirect.
+    if (platform === "instagram") { void import("./profileScan").then((m) => m.scanProfile(userId, { syncFirst: true })).catch((err) => console.error("[ProfileScan] on-connect scan failed:", err)); }
     return res.redirect(`/social?connected=1&platform=${platform}`);
   });
 

@@ -13,6 +13,14 @@ import { adminRouter } from "./routers/admin";
 import { stripeRouter } from "./routers/stripe";
 import { chatRouter } from "./routers/chat";
 import { memoryRouter } from "./routers/memory";
+import { editorRouter } from "./routers/editor";
+import { coachRouter } from "./routers/coach";
+import { captureRouter } from "./routers/capture";
+import { brandRouter } from "./routers/brand";
+import { pushRouter } from "./routers/push";
+import { notificationsRouter } from "./routers/notifications";
+import { viralityEngineRouter } from "./routers/viralityEngine";
+import { nicheScanRouter } from "./routers/nicheScan";
 
 export const appRouter = router({
   system: systemRouter,
@@ -30,6 +38,14 @@ export const appRouter = router({
   onboarding: onboardingRouter,
   subscription: subscriptionRouter,
   video: videoRouter,
+  editor: editorRouter,
+  coach: coachRouter,
+  capture: captureRouter,
+  notifications: notificationsRouter,
+  brand: brandRouter,
+  push: pushRouter,
+  viralityEngine: viralityEngineRouter,
+  nicheScan: nicheScanRouter,
   social: socialRouter,
   scheduling: schedulingRouter,
   analytics: analyticsRouter,

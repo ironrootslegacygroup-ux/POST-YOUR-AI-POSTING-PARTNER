@@ -1,19 +1,45 @@
 import AppLayout from "@/components/AppLayout";
+import ManualBaseline from "@/components/ManualBaseline";
 import { trpc } from "@/lib/trpc";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { BarChart3, TrendingUp, Eye, Heart, Share2, MousePointer } from "lucide-react";
 
 export default function Analytics() {
-  const { data, isLoading } = trpc.analytics.getMyAnalytics.useQuery();
+  const { data } = trpc.analytics.getMyAnalytics.useQuery();
+  const records = trpc.analytics.performanceRecords.useQuery();
+  const profileQ = trpc.analytics.profile.useQuery();
+  const prof: any = (profileQ.data as any)?.profile ?? null;
+  const utils = trpc.useUtils();
+  const sync = trpc.analytics.syncMetrics.useMutation({ onSuccess: (r: any) => { toast.success(r?.message || "Analytics sync started"); [10000,25000,45000,75000,110000].forEach(ms => setTimeout(() => { void records.refetch(); void utils.analytics.getMyAnalytics.invalidate(); }, ms)); }, onError: (e: any) => toast.error(e.message) });
 
+  const scan = trpc.analytics.scanProfile.useMutation({ onSuccess: () => { toast.success("Profile scan complete"); void profileQ.refetch(); void records.refetch(); void utils.analytics.getMyAnalytics.invalidate(); }, onError: (e: any) => toast.error(e.message) });
   return (
     <AppLayout>
       <div className="p-6 max-w-6xl mx-auto">
         <div className="mb-8">
           <h1 className="font-heading text-2xl font-bold">Analytics</h1>
           <p className="text-muted-foreground text-sm mt-1">Track your content performance across all platforms</p>
+          <Button className="mt-4" disabled={sync.isPending} onClick={() => sync.mutate()}>{sync.isPending ? "Syncing..." : "Sync Analytics"}</Button>
+          <Button className="mt-4 ml-2" variant="secondary" disabled={scan.isPending} onClick={() => scan.mutate()}>{scan.isPending ? "Scanning profile..." : "Scan Profile"}</Button>
         </div>
+
+        <Card className="bg-card border-border mb-8"><CardHeader><CardTitle className="text-base">Profile Scan{prof?.handle ? ` - ${String(prof.handle).startsWith("@") ? prof.handle : "@" + prof.handle}` : ""}</CardTitle></CardHeader><CardContent className="space-y-3 text-sm">
+          <ManualBaseline />{!prof ? <p className="text-muted-foreground">No profile scan yet. Tap Scan Profile to sync your full recent Instagram history (up to 200 posts) and build your personal baselines. It also runs automatically when you connect Instagram.</p> : (<>
+            {(prof.summary ?? []).map((line: string, i: number) => <p key={i}>{line}</p>)}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+              <div><p className="text-muted-foreground">Food posts</p><p className="font-bold text-lg">{prof.baselines?.food?.posts ?? "-"}</p><p className="text-xs text-muted-foreground">avg likes {prof.baselines?.food?.likes?.avg ?? "-"} - views {prof.baselines?.food?.views?.avg ?? "unavailable"}</p></div>
+              <div><p className="text-muted-foreground">Product / other</p><p className="font-bold text-lg">{prof.baselines?.productOther?.posts ?? "-"}</p><p className="text-xs text-muted-foreground">avg likes {prof.baselines?.productOther?.likes?.avg ?? "-"} - views avg {prof.baselines?.productOther?.views?.avg ?? "-"}</p></div>
+              <div><p className="text-muted-foreground">Median views</p><p className="font-bold text-lg">{prof.baselines?.all?.views?.median ?? "-"}</p><p className="text-xs text-muted-foreground">target {prof.goals?.targetViewsPerPost ?? "-"} / post</p></div>
+              <div><p className="text-muted-foreground">Top post views</p><p className="font-bold text-lg">{prof.baselines?.all?.views?.max ?? "-"}</p><p className="text-xs text-muted-foreground">{prof.audit?.viewsAvailable ?? 0} measured, {prof.audit?.viewsUnavailable ?? 0} unavailable</p></div>
+            </div>
+            <p className="text-xs text-muted-foreground">{prof.audit?.note}</p>
+            <p className="text-xs text-muted-foreground">Style: avg caption {prof.style?.avgCaptionChars ?? "-"} chars, {prof.style?.avgHashtags ?? "-"} hashtags. Top tags: {(prof.style?.topHashtags ?? []).slice(0, 6).map((t: any) => t.value).join(" ")}. Goal: {prof.goals?.focus} {prof.goals?.suggestedCadence}</p>
+            <p className="text-xs text-muted-foreground">Last scanned {prof.scannedAt ? new Date(prof.scannedAt).toLocaleString() : "-"} - {prof.audit?.syncedPosts ?? 0} posts</p>
+          </>)}
+        </CardContent></Card>
 
         {/* Pipeline status */}
         <div className="grid grid-cols-2 lg:grid-cols-5 gap-4 mb-8">
@@ -55,8 +81,7 @@ export default function Analytics() {
           ))}
         </div>
 
-        {/* Recent analytics records */}
-        <Card className="bg-card border-border">
+        <Card className="bg-card border-border mb-8" data-testid="performance-records-card">
           <CardHeader>
             <CardTitle className="font-heading text-base flex items-center gap-2">
               <BarChart3 className="w-4 h-4 text-primary" />
@@ -64,42 +89,25 @@ export default function Analytics() {
             </CardTitle>
           </CardHeader>
           <CardContent>
-            {isLoading ? (
-              <div className="space-y-3">{[1,2,3].map(i => <div key={i} className="h-12 bg-muted/50 rounded-lg animate-pulse" />)}</div>
-            ) : (data?.recentAnalytics?.length ?? 0) === 0 ? (
+            {records.isLoading ? (
+              <div className="space-y-3">{[1, 2, 3].map((i) => <div key={i} className="h-12 bg-muted/50 rounded-lg animate-pulse" />)}</div>
+            ) : !records.data?.length ? (
               <div className="text-center py-12">
                 <TrendingUp className="w-10 h-10 text-muted-foreground/30 mx-auto mb-3" />
-                <p className="text-sm text-muted-foreground">No analytics data yet</p>
-                <p className="text-xs text-muted-foreground mt-1">Analytics will appear once your posts start getting engagement</p>
+                <p className="text-sm text-muted-foreground">No performance records yet. Tap Sync Analytics to pull Facebook and Instagram video metrics.</p>
               </div>
             ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead>
-                    <tr className="border-b border-border text-muted-foreground text-xs">
-                      <th className="text-left py-2 pr-4">Platform</th>
-                      <th className="text-right py-2 px-4">Views</th>
-                      <th className="text-right py-2 px-4">Likes</th>
-                      <th className="text-right py-2 px-4">Shares</th>
-                      <th className="text-right py-2 px-4">Clicks</th>
-                      <th className="text-right py-2 pl-4">Date</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {data?.recentAnalytics?.map((a) => (
-                      <tr key={a.id} className="border-b border-border/50 hover:bg-muted/30">
-                        <td className="py-3 pr-4">
-                          <Badge className="text-xs bg-primary/10 text-primary border-primary/20">{a.platform}</Badge>
-                        </td>
-                        <td className="text-right py-3 px-4 text-muted-foreground">{a.views.toLocaleString()}</td>
-                        <td className="text-right py-3 px-4 text-muted-foreground">{a.likes.toLocaleString()}</td>
-                        <td className="text-right py-3 px-4 text-muted-foreground">{a.shares.toLocaleString()}</td>
-                        <td className="text-right py-3 px-4 text-muted-foreground">{a.clicks.toLocaleString()}</td>
-                        <td className="text-right py-3 pl-4 text-muted-foreground">{new Date(a.fetchedAt).toLocaleDateString()}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+              <div className="space-y-2">
+                {records.data.map((r) => {
+                  const m = (r.metrics ?? {}) as Record<string, unknown>;
+                  const n = (k: string) => typeof m[k] === "number" && Number.isFinite(m[k]) ? (m[k] as number).toLocaleString() : k === "views" ? "unavailable" : "0";
+                  return (
+                    <div key={r.id} className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-2 text-sm" data-testid={`performance-record-${r.id}`}>
+                      <span className="min-w-0 truncate"><Badge variant="outline" className="mr-2">{r.platform}</Badge>{r.title || r.externalPostId}</span>
+                      <span className="text-muted-foreground" data-testid={`performance-record-${r.id}-metrics`}>views {n("views")} · likes {n("likes")} · comments {n("comments")} · shares {n("shares")}</span>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </CardContent>

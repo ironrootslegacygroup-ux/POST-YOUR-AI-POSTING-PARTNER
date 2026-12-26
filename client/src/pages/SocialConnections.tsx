@@ -5,13 +5,13 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { toast } from "sonner";
-import { Globe, Trash2, CheckCircle2, Loader2, Link2, RefreshCw, Lock, Info, AlertTriangle } from "lucide-react";
+import { Globe, Trash2, CheckCircle2, Loader2, Link2, RefreshCw, Lock, Info, AlertTriangle, Plus } from "lucide-react";
 import { useSearch } from "wouter";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 
 const PLATFORM_INFO: Record<string, { label: string; color: string; description: string; scopes: string; envKey: string }> = {
   tiktok: { label: "TikTok", color: "text-chart-4", description: "Upload and publish short-form videos directly to TikTok.", scopes: "user.info.basic, video.upload, video.publish", envKey: "TIKTOK_CLIENT_KEY" },
-  instagram: { label: "Instagram", color: "text-chart-4", description: "Publish Reels and feed videos to your Instagram Business account.", scopes: "instagram_basic, instagram_content_publish", envKey: "FACEBOOK_APP_ID" },
+  instagram: { label: "Instagram", color: "text-chart-4", description: "Publish Reels and feed videos to your Instagram Business account.", scopes: "instagram_basic, instagram_content_publish, instagram_manage_insights", envKey: "FACEBOOK_APP_ID" },
   youtube: { label: "YouTube", color: "text-destructive", description: "Upload videos and Shorts to your YouTube channel.", scopes: "youtube.upload, youtube.readonly", envKey: "YOUTUBE_CLIENT_ID" },
   facebook: { label: "Facebook", color: "text-chart-5", description: "Post videos to your Facebook Pages.", scopes: "pages_manage_posts, publish_video", envKey: "FACEBOOK_APP_ID" },
   twitter: { label: "X / Twitter", color: "text-foreground", description: "Post video tweets to your X (Twitter) account.", scopes: "tweet.read, tweet.write, users.read", envKey: "TWITTER_CLIENT_ID" },
@@ -36,11 +36,13 @@ export default function SocialConnections() {
   const { data: subData } = trpc.subscription.getMyTier.useQuery();
   const { data: platformStatus, refetch: refetchStatus } = trpc.social.platformStatus.useQuery();
   const [connecting, setConnecting] = useState<string | null>(null);
-  const [disconnecting, setDisconnecting] = useState<string | null>(null);
+  const [disconnecting, setDisconnecting] = useState<number | null>(null);
   const [credentialModalPlatform, setCredentialModalPlatform] = useState<string | null>(null);
+  const [noPage, setNoPage] = useState(false);
+  const [noInstagram, setNoInstagram] = useState(false);
 
-  const disconnect = trpc.social.disconnectPlatform.useMutation({
-    onSuccess: () => { toast.success("Platform disconnected"); setDisconnecting(null); refetch(); },
+  const disconnect = trpc.social.disconnectAccount.useMutation({
+    onSuccess: () => { toast.success("Account disconnected"); setDisconnecting(null); refetch(); },
     onError: (err) => { toast.error(err.message); setDisconnecting(null); },
   });
 
@@ -49,6 +51,7 @@ export default function SocialConnections() {
     const connectedPlatform = params.get("connected");
     const errorPlatform = params.get("platform");
     const errorCode = params.get("error");
+    if ((connectedPlatform || errorCode) && window.opener) window.opener.postMessage({ type: "post-social-oauth", connected: connectedPlatform, platform: errorPlatform, error: errorCode }, window.location.origin);
     if (connectedPlatform === "1" && errorPlatform) {
       const label = PLATFORM_INFO[errorPlatform]?.label ?? errorPlatform;
       toast.success(`${label} connected successfully!`);
@@ -58,24 +61,44 @@ export default function SocialConnections() {
       const errorMap: Record<string, string> = {
         auth_required: "You must be signed in to connect a platform.",
         not_configured: "This platform's credentials are not yet configured.",
+        coming_soon: "This platform is coming soon.",
         platform_denied: "You denied access. Try again if this was a mistake.",
         missing_params: "OAuth response was incomplete. Please try again.",
         invalid_state: "OAuth session expired. Please try again.",
         token_exchange_failed: "Could not obtain access from the platform. Please try again.",
         db_error: "A database error occurred. Please try again.",
+        no_page: "No Page shared, reconnect and select your Page",
+        no_instagram: "No Instagram professional account found. Reconnect Instagram and, when Facebook asks, select your Facebook Page and the Instagram account linked to it.",
       };
       const label = errorPlatform ? (PLATFORM_INFO[errorPlatform]?.label ?? errorPlatform) : "";
       const msg = errorMap[errorCode] ?? "Connection failed. Please try again.";
+      if (errorCode === "no_page") setNoPage(true);
+      if (errorCode === "no_instagram") setNoInstagram(true);
       toast.error(label ? `${label}: ${msg}` : msg);
       window.history.replaceState({}, "", "/social");
     }
   }, [search]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const tierOk = subData?.tier === "pro" || subData?.tier === "top_tier" || subData?.isSuperAdmin;
-  const connectedPlatforms = new Map(connections?.map((c) => [c.platform, c]) ?? []);
+    useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin || event.data?.type !== "post-social-oauth") return;
+      if (event.data.error === "no_page") { setNoPage(true); toast.error("Meta connected your profile but returned no Facebook Page. Check Page access, then try Connect again."); }
+      if (event.data.error === "no_instagram") setNoInstagram(true);
+      else if (event.data.error) toast.error("Connection failed: " + event.data.error);
+      else if (event.data.connected) toast.success("Connected successfully");
+      void refetch();
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, []);
+  const tierOk = !!subData?.features.social;
+  const accountsByPlatform = new Map<string, NonNullable<typeof connections>>();
+  for (const c of connections ?? []) accountsByPlatform.set(c.platform, [...(accountsByPlatform.get(c.platform) ?? []), c]);
 
-  const handleConnect = useCallback(async (platform: string) => {
-    if (!tierOk) { toast.error("Upgrade to Pro or Top Tier to connect social platforms."); return; }
+  const handleConnect = useCallback(async (platform: string, add = false) => {
+    const soon = (platformStatus as Record<string, { comingSoon?: boolean }> | undefined)?.[platform]?.comingSoon ?? false;
+    if (soon) { toast.info(`${PLATFORM_INFO[platform]?.label ?? platform} publishing is coming soon.`); return; }
+    if (!tierOk) { window.dispatchEvent(new CustomEvent("post:upgrade", { detail: "UPGRADE_REQUIRED:social:starter:tier" })); return; }
     // Check if platform is configured before attempting OAuth
     const isConfigured = (platformStatus as Record<string, { configured?: boolean }> | undefined)?.[platform]?.configured ?? false;
     if (!isConfigured) {
@@ -84,7 +107,7 @@ export default function SocialConnections() {
     }
     setConnecting(platform);
     try {
-      const resp = await fetch(`/api/social/initiate/${platform}`, { credentials: "include" });
+      const resp = await fetch(`${import.meta.env.BASE_URL}api/social/initiate/${platform}${add ? "?add=1" : ""}`, { credentials: "include" });
       if (!resp.ok) {
         const body = await resp.json().catch(() => ({})) as { error?: string };
         if (body.error === "not_configured") {
@@ -103,7 +126,7 @@ export default function SocialConnections() {
     } finally {
       setConnecting(null);
     }
-  }, [tierOk, refetch, refetchStatus]);
+  }, [tierOk, refetch, refetchStatus, platformStatus]);
 
   const allUnconfigured = !connectionsLoading && Object.values(platformStatus ?? {}).every((s) => !(s as { configured?: boolean })?.configured);
 
@@ -113,7 +136,7 @@ export default function SocialConnections() {
         <div className="flex items-center justify-between mb-8">
           <div>
             <h1 className="font-heading text-2xl font-bold">Social Connections</h1>
-            <p className="text-muted-foreground text-sm mt-1">Connect your accounts via a secure in-app authorization popup.</p>
+            <p className="text-muted-foreground text-sm mt-1">Connect an account for each business — add as many per platform as you need. POST picks the right one before posting and asks you to confirm.</p>
           </div>
           <Button size="sm" variant="outline" onClick={() => { refetch(); refetchStatus(); }} disabled={connectionsLoading} className="border-border">
             <RefreshCw className={`w-4 h-4 mr-2 ${connectionsLoading ? "animate-spin" : ""}`} />Refresh
@@ -141,13 +164,27 @@ export default function SocialConnections() {
           </div>
         )}
 
+        {noPage && (
+          <div className="bg-destructive/10 border border-destructive/30 rounded-xl p-4 mb-6 flex items-start gap-3" data-testid="facebook-no-page-alert">
+            <Info className="w-5 h-5 text-destructive shrink-0 mt-0.5" />
+            <p className="text-sm font-semibold text-destructive">No Page shared, reconnect and select your Page</p>
+          </div>
+        )}
+
+        {noInstagram && (
+          <div className="bg-destructive/10 border border-destructive/30 rounded-xl p-4 mb-6 flex items-start gap-3" data-testid="instagram-no-account-alert">
+            <Info className="w-5 h-5 text-destructive shrink-0 mt-0.5" />
+            <p className="text-sm font-semibold text-destructive">No Instagram professional account found. Reconnect Instagram and, when Facebook asks, select your Facebook Page and the Instagram account linked to it.</p>
+          </div>
+        )}
+
         <div className="grid grid-cols-1 gap-4">
           {Object.entries(PLATFORM_INFO).map(([key, info]) => {
-            const connection = connectedPlatforms.get(key as "tiktok");
-            const isConnected = !!connection;
+            const accounts = accountsByPlatform.get(key) ?? [];
+            const isConnected = accounts.length > 0;
             const isConfigured = (platformStatus as Record<string, { configured?: boolean }> | undefined)?.[key]?.configured ?? false;
+            const isComingSoon = (platformStatus as Record<string, { comingSoon?: boolean }> | undefined)?.[key]?.comingSoon ?? false;
             const isConnectingThis = connecting === key;
-            const isDisconnectingThis = disconnecting === key;
             return (
               <Card key={key} className="bg-card border-border">
                 <CardContent className="p-4">
@@ -158,29 +195,29 @@ export default function SocialConnections() {
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center gap-2 flex-wrap">
                         <p className="font-medium text-sm">{info.label}</p>
-                        {!isConfigured && !isConnected && (
+                        {isComingSoon ? (
+                          <Badge variant="outline" className="text-xs border-muted-foreground/40 text-muted-foreground">
+                            Coming Soon
+                          </Badge>
+                        ) : (!isConfigured && !isConnected && (
                           <Badge variant="outline" className="text-xs border-amber-500/40 text-amber-500">
                             <Lock className="w-2.5 h-2.5 mr-1" />Credentials Required
                           </Badge>
-                        )}
+                        ))}
                       </div>
-                      {isConnected
-                        ? <p className="text-xs text-chart-2 mt-0.5">{connection.accountHandle ?? connection.accountName ?? "Connected"}</p>
-                        : <p className="text-xs text-muted-foreground mt-0.5">{info.description}</p>
-                      }
+                      <p className="text-xs text-muted-foreground mt-0.5">{isConnected ? `${accounts.length} account${accounts.length > 1 ? "s" : ""} connected` : info.description}</p>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
-                      {isConnected ? (
-                        <>
-                          <Badge className="bg-chart-2/10 text-chart-2 border-chart-2/30 text-xs">
-                            <CheckCircle2 className="w-3 h-3 mr-1" />Connected
-                          </Badge>
-                          <Button size="sm" variant="ghost" onClick={() => { setDisconnecting(key); disconnect.mutate({ platform: key as "tiktok" }); }} disabled={isDisconnectingThis || disconnect.isPending} className="text-destructive hover:text-destructive hover:bg-destructive/10">
-                            {isDisconnectingThis ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}
-                          </Button>
-                        </>
+                      {isComingSoon ? (
+                        <Button size="sm" variant="outline" disabled className="border-border text-muted-foreground cursor-not-allowed" data-testid={`social-comingsoon-${key}`}>
+                          Coming Soon
+                        </Button>
+                      ) : isConnected ? (
+                        <Button size="sm" variant="outline" disabled={!tierOk || isConnectingThis} onClick={() => handleConnect(key, true)} data-testid={`add-account-${key}`}>
+                          {isConnectingThis ? <Loader2 className="w-4 h-4 animate-spin" /> : <><Plus className="w-4 h-4 mr-1.5" />Add Account</>}
+                        </Button>
                       ) : isConfigured ? (
-                        <Button size="sm" disabled={!tierOk || isConnectingThis} onClick={() => handleConnect(key)} className="glow-violet">
+                        <Button size="sm" disabled={!tierOk || isConnectingThis} onClick={() => handleConnect(key)} className="glow-violet" data-testid={`connect-${key}`}>
                           {isConnectingThis ? <Loader2 className="w-4 h-4 animate-spin" /> : <><Link2 className="w-4 h-4 mr-1.5" />Connect</>}
                         </Button>
                       ) : (
@@ -190,8 +227,21 @@ export default function SocialConnections() {
                       )}
                     </div>
                   </div>
-                  {isConnected && <p className="text-xs text-muted-foreground mt-2 pl-14">Permissions: <span className="text-foreground/60">{info.scopes}</span></p>}
-                  {!isConnected && !isConfigured && (
+                  {isConnected && (
+                    <div className="mt-3 pl-14 space-y-1.5" data-testid={`accounts-${key}`}>
+                      {accounts.map((a) => (
+                        <div key={a.id} className="flex items-center justify-between rounded-lg border border-border px-3 py-2" data-testid={`account-row-${a.id}`}>
+                          <span className="text-sm flex items-center gap-1.5"><CheckCircle2 className="w-3.5 h-3.5 text-chart-2" />{a.accountHandle ?? a.accountName ?? "Connected"}</span>
+                          <Button size="sm" variant="ghost" onClick={() => { setDisconnecting(a.id); disconnect.mutate({ id: a.id }); }} disabled={disconnecting === a.id}
+                            className="h-7 text-destructive hover:text-destructive hover:bg-destructive/10" data-testid={`disconnect-account-${a.id}`}>
+                            {disconnecting === a.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
+                          </Button>
+                        </div>
+                      ))}
+                      {(key === "instagram" || key === "facebook") && <p className="text-[11px] text-muted-foreground">Adding another business? In the Meta prompt, select every Page / Instagram account you want POST to use.</p>}
+                    </div>
+                  )}
+                  {!isConnected && !isConfigured && !isComingSoon && (
                     <p className="text-xs text-muted-foreground mt-2 pl-14">
                       Add <code className="text-xs bg-muted px-1 rounded">{info.envKey}</code> in <strong>Settings &rarr; Secrets</strong> to activate.
                     </p>

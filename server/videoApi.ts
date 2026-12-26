@@ -17,6 +17,9 @@ import { ENV } from "./_core/env";
 const FAL_BASE_URL = "https://queue.fal.run";
 // Fal.ai image-to-video model — Kling v2 (high quality, fast)
 const VIDEO_MODEL = "fal-ai/kling-video/v2/master/image-to-video";
+// Fal queue status/result endpoints use only the app namespace (first two path segments),
+// not the full model path. See https://docs.fal.ai/model-endpoints/queue
+const VIDEO_APP_NAMESPACE = "fal-ai/kling-video";
 
 interface FalSubmitResponse {
   request_id: string;
@@ -70,7 +73,7 @@ function getApiKey(): string {
  * Submit an image-to-video generation job to Fal.ai.
  * Returns a request_id for polling.
  */
-async function submitVideoJob(
+export async function submitVideoJob(
   imageUrl: string,
   prompt: string,
   durationSeconds: number = 5,
@@ -128,9 +131,9 @@ async function submitVideoJob(
  * Poll for video generation completion.
  * Polls every 3 seconds for up to maxWaitMs (default 120 seconds).
  */
-async function pollForCompletion(
+export async function pollForCompletion(
   requestId: string,
-  maxWaitMs: number = 120_000,
+  maxWaitMs: number = 300_000,
 ): Promise<string> {
   const apiKey = getApiKey();
   const startTime = Date.now();
@@ -140,15 +143,23 @@ async function pollForCompletion(
     await new Promise((resolve) => setTimeout(resolve, pollInterval));
 
     const statusResp = await fetch(
-      `${FAL_BASE_URL}/${VIDEO_MODEL}/requests/${requestId}/status`,
+      `${FAL_BASE_URL}/${VIDEO_APP_NAMESPACE}/requests/${requestId}/status`,
       {
         headers: { Authorization: `Key ${apiKey}` },
       },
     );
 
     if (!statusResp.ok) {
-      // Transient error — keep polling
-      console.warn(`[videoApi] Status poll failed (${statusResp.status}), retrying...`);
+      // Permanent errors (auth / wrong URL) must fail fast — retrying is pointless.
+      if ([401, 403, 404, 405].includes(statusResp.status)) {
+        throw new VideoApiError(
+          `Video status check failed (${statusResp.status}) — check API key / endpoint.`,
+          statusResp.status,
+          statusResp.status === 429 ? "rate_limit" : "network",
+        );
+      }
+      // Transient (5xx / 429) — keep polling
+      console.warn(`[videoApi] Status poll transient error (${statusResp.status}), retrying...`);
       continue;
     }
 
@@ -157,7 +168,7 @@ async function pollForCompletion(
     if (status.status === "COMPLETED") {
       // Fetch the actual result
       const resultResp = await fetch(
-        `${FAL_BASE_URL}/${VIDEO_MODEL}/requests/${requestId}`,
+        `${FAL_BASE_URL}/${VIDEO_APP_NAMESPACE}/requests/${requestId}`,
         {
           headers: { Authorization: `Key ${apiKey}` },
         },

@@ -9,6 +9,10 @@ import { registerShopifyOAuthRoutes } from "../shopify";
 import { registerSocialOAuthRoutes } from "../socialOAuth";
 import { appRouter } from "../routers";
 import { registerUploadProxy } from "../uploadProxy";
+import { registerChunkUpload } from "../chunkUpload";
+import { registerFrameRoutes } from "../frames";
+import { registerLiveRoutes, resumeLiveOnBoot, setLiveCompiler } from "../live";
+import { startLiveEdit } from "../routers/editor";
 import { createContext } from "./context";
 import { serveStatic, setupVite } from "./vite";
 import { sdk } from "./sdk";
@@ -20,7 +24,6 @@ import { getStripe } from "../stripe";
 import { getDb } from "../db";
 import { users } from "../../drizzle/schema";
 import { eq } from "drizzle-orm";
-import { updateUserTier } from "../db";
 
 function isPortAvailable(port: number): Promise<boolean> {
   return new Promise(resolve => {
@@ -76,54 +79,24 @@ async function startServer() {
       return res.json({ verified: true });
     }
     try {
+      const { syncSubscription } = await import("../billing");
       if (event.type === "checkout.session.completed") {
         const session = event.data.object as import("stripe").default.Checkout.Session;
         const userId = session.metadata?.user_id ? parseInt(session.metadata.user_id) : null;
-        const targetTier = session.metadata?.target_tier as "pro" | "top_tier" | undefined;
-        const stripeCustomerId = typeof session.customer === "string" ? session.customer : null;
         const subscriptionId = typeof session.subscription === "string" ? session.subscription : null;
-        if (userId && targetTier) {
-          const db = await getDb();
-          if (db) {
-            await updateUserTier(userId, targetTier);
-            if (stripeCustomerId || subscriptionId) {
-              await db.update(users)
-                .set({
-                  ...(stripeCustomerId ? { stripeCustomerId } : {}),
-                  ...(subscriptionId ? { stripeSubscriptionId: subscriptionId } : {}),
-                })
-                .where(eq(users.id, userId));
-            }
-          }
-          console.log(`[Stripe Webhook] Upgraded user ${userId} to ${targetTier}`);
+        if (userId && subscriptionId) {
+          await syncSubscription(userId, subscriptionId);
+          console.log(`[Stripe Webhook] Synced subscription for user ${userId}`);
         }
-      } else if (event.type === "customer.subscription.updated") {
-        // Handle plan changes (upgrade/downgrade) and renewal status changes
+      } else if (event.type.startsWith("customer.subscription.")) {
+        // created / updated / deleted / paused / resumed — always re-read the truth from Stripe
         const sub = event.data.object as import("stripe").default.Subscription;
         const db = await getDb();
         if (db) {
           const rows = await db.select().from(users).where(eq(users.stripeSubscriptionId, sub.id)).limit(1);
           if (rows[0]) {
-            const { tierFromPriceId } = await import("../products");
-            const priceId = sub.items.data[0]?.price?.id ?? "";
-            const newTier = tierFromPriceId(priceId);
-            if (newTier && sub.status === "active") {
-              await updateUserTier(rows[0].id, newTier);
-              console.log(`[Stripe Webhook] Updated user ${rows[0].id} to tier ${newTier} via subscription.updated`);
-            } else if (sub.status === "past_due" || sub.status === "unpaid") {
-              console.warn(`[Stripe Webhook] Subscription ${sub.id} is ${sub.status} — keeping current tier`);
-            }
-          }
-        }
-      } else if (event.type === "customer.subscription.deleted") {
-        const sub = event.data.object as import("stripe").default.Subscription;
-        const db = await getDb();
-        if (db) {
-          const rows = await db.select().from(users).where(eq(users.stripeSubscriptionId, sub.id)).limit(1);
-          if (rows[0]) {
-            await updateUserTier(rows[0].id, "starter");
-            await db.update(users).set({ stripeSubscriptionId: null }).where(eq(users.id, rows[0].id));
-            console.log(`[Stripe Webhook] Downgraded user ${rows[0].id} to starter (subscription cancelled)`);
+            await syncSubscription(rows[0].id, sub.id);
+            console.log(`[Stripe Webhook] ${event.type} → re-synced user ${rows[0].id}`);
           }
         }
       }
@@ -145,8 +118,18 @@ async function startServer() {
     if (body && typeof body === "object") {
       const suspicious = ["role", "isSuperAdmin", "isAdmin", "tier", "isCron", "taskUid"];
 
+      // Some endpoints legitimately accept a `tier` enum as input (e.g. Stripe
+      // checkout). Exempt those specific procedures from the `tier` field check
+      // while keeping privilege-escalation protection everywhere else.
+      const TIER_INPUT_ALLOWED = ["stripe.createCheckoutSession"];
+      const procedures = (req.path || "").replace(/^\//, "").split(",");
+      const tierAllowed = procedures.some((p) => TIER_INPUT_ALLOWED.includes(p));
+      const activeSuspicious = tierAllowed
+        ? suspicious.filter((k) => k !== "tier")
+        : suspicious;
+
       const allKeys = collectKeys(body);
-      const found = suspicious.filter((k) => allKeys.includes(k));
+      const found = activeSuspicious.filter((k) => allKeys.includes(k));
       if (found.length > 0) {
         const ip = getClientIp(req);
         // Attempt to get user from session for logging (best-effort)
@@ -201,6 +184,11 @@ async function startServer() {
   registerSocialOAuthRoutes(app);
 
   registerUploadProxy(app);
+  registerChunkUpload(app);
+  registerFrameRoutes(app);
+  registerLiveRoutes(app);
+  setLiveCompiler(startLiveEdit);
+  setTimeout(() => { void resumeLiveOnBoot().catch((e) => console.error("[live] resume failed", e)); }, 5000);
 
   // Scheduled Post Handler — must be before tRPC middleware
   app.post("/api/scheduled/post-video", async (req, res) => {
@@ -230,7 +218,7 @@ async function startServer() {
         platformPostId,
       });
       await updateVideoDraft(scheduledPost.draftId, scheduledPost.userId, { status: "posted" });
-      await notifyOwner({
+      void notifyOwner({
         title: "Scheduled Post Published",
         content: `Draft "${draft.title}" was automatically posted to ${scheduledPost.platform}.`,
       });
@@ -247,6 +235,80 @@ async function startServer() {
     }
   });
 
+  // ── Platform cron endpoints (see /app/.emergent/crons.yml) ─────────────────────
+  // Cron endpoints must ack 2xx immediately; enqueue/background the actual work.
+  const cronAuthOk = (req: import("express").Request): boolean => {
+    const secret = process.env.WEBHOOK_CRON_SECRET || "";
+    const header = req.headers.authorization || "";
+    const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+    if (!secret || !token || token.length !== secret.length) return false;
+    let diff = 0;
+    for (let i = 0; i < secret.length; i++) diff |= secret.charCodeAt(i) ^ token.charCodeAt(i);
+    return diff === 0;
+  };
+
+  // Daily: purge POST Coach conversation memory older than 24h.
+  app.post("/api/cron/purge-conversations", async (req, res) => {
+    // Cron endpoints must ack 2xx immediately; enqueue/background the actual work.
+    if (!cronAuthOk(req)) return res.status(401).json({ error: "unauthorized" });
+    res.json({ ok: true });
+    import("../viralityScan").then((m) => m.purgeExpiredConversations()).catch((e) => console.warn("[Cron] purge failed:", e));
+  });
+
+  // Weekly: self-evolving virality scan -> new reviewable proposals.
+  app.post("/api/cron/virality-scan", async (req, res) => {
+    // Cron endpoints must ack 2xx immediately; enqueue/background the actual work.
+    if (!cronAuthOk(req)) return res.status(401).json({ error: "unauthorized" });
+    res.json({ ok: true });
+    import("../viralityScan").then((m) => m.ensureViralityFresh("cron", true)).catch((e) => console.warn("[Cron] scan failed:", e));
+  });
+
+  // Daily: refresh the 24h viral-benchmark layer of brand memory for all users.
+  app.post("/api/cron/refresh-benchmarks", async (req, res) => {
+    // Cron endpoints must ack 2xx immediately; enqueue/background the actual work.
+    if (!cronAuthOk(req)) return res.status(401).json({ error: "unauthorized" });
+    res.json({ ok: true });
+    import("../brandIntel").then((m) => m.refreshAllStaleBenchmarks()).catch((e) => console.warn("[Cron] benchmark refresh failed:", e));
+  });
+
+
+  // Daily: refresh Facebook/Instagram/TikTok performance metrics for all users.
+  app.post("/api/cron/refresh-performance", async (req, res) => {
+    if (!cronAuthOk(req)) return res.status(401).json({ error: "unauthorized" });
+    res.json({ ok: true });
+    import("../performance").then((m) => m.refreshPerformanceAllUsers()).then((r) => console.log("[Cron] refresh-performance", r.users, r.results)).catch((e) => console.warn("[Cron] refresh-performance failed:", e));
+  });
+  // Weekly: real metrics -> rule correlation -> Virality Core rewrite.
+  app.post("/api/cron/metrics-weekly", async (req, res) => {
+    // Cron endpoints must ack 2xx immediately; enqueue/background the actual work.
+    if (!cronAuthOk(req)) return res.status(401).json({ error: "unauthorized" });
+    res.json({ ok: true });
+    import("../weeklyMetrics").then((m) => m.runWeeklyMetricsScan()).catch((e) => console.warn("[Cron] weekly metrics failed:", e));
+  });
+
+  // Every 10 min: publish scheduled posts that are due (2/day overflow queue).
+  app.post("/api/cron/post-due", async (req, res) => {
+    // Cron endpoints must ack 2xx immediately; enqueue/background the actual work.
+    if (!cronAuthOk(req)) return res.status(401).json({ error: "unauthorized" });
+    res.json({ ok: true });
+    import("../autopublish").then((m) => m.publishDueScheduled()).catch((e) => console.warn("[Cron] post-due failed:", e));
+    // Same tick keeps temporary media in check (self-throttled to hourly).
+    import("../storageSweep").then((m) => m.sweepStorage()).catch((e) => console.warn("[Cron] storage sweep failed:", e));
+  });
+
+  // Restart edits that a server restart interrupted (they'd otherwise sit in "generating" forever).
+  // Resume edits cut off by a restart; the database may still be starting, so keep trying for ~5 min.
+  const resume = (left: number) => import("../routers/editor").then((m) => m.resumeInterruptedEdits())
+    .then((n) => n && console.log(`[editor] resumed ${n} interrupted edit(s)`))
+    .catch(() => { if (left > 0) setTimeout(() => resume(left - 1), 15_000); });
+  setTimeout(() => resume(20), 8_000);
+
+  // Clear temp media left from before a restart.
+  setTimeout(() => { import("../storageSweep").then((m) => m.sweepStorage(true)).catch(() => {}); }, 60_000);
+
+  // Seed the Virality Engine: first scan runs automatically once the server is up (no-op if fresh).
+  setTimeout(() => { import("../viralityScan").then((m) => m.ensureViralityFresh("boot")).catch(() => {}); }, 30_000);
+
   // tRPC API
   app.use(
     "/api/trpc",
@@ -257,7 +319,8 @@ async function startServer() {
   );
 
   if (process.env.NODE_ENV === "development") {
-    await setupVite(app, server);
+    app.use("/api", (_req, res) => res.status(404).json({ error: "Not found" }));
+  await setupVite(app, server);
   } else {
     serveStatic(app);
   }

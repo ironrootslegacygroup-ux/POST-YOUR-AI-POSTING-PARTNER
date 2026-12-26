@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, lte, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, isNull, lte, or, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
 import {
   type InsertBrandProfile,
@@ -12,7 +12,9 @@ import {
   type InsertVideoDraft,
   type InsertVideoIngestion,
   brandProfiles,
+  creatorProfiles,
   postAnalytics,
+  postPerformance,
   productTags,
   products,
   scheduledPosts,
@@ -97,13 +99,6 @@ export async function getUserById(id: number) {
   return result.length > 0 ? result[0] : undefined;
 }
 
-export async function updateUserTier(userId: number, tier: "starter" | "pro" | "top_tier") {
-  const db = await getDb();
-  if (!db) return;
-  await db.update(users).set({ tier }).where(eq(users.id, userId));
-}
-
-
 export async function updateUserRole(userId: number, role: "user" | "admin" | "super_admin") {
   const db = await getDb();
   if (!db) return;
@@ -177,10 +172,47 @@ export async function updateVideoIngestionStatus(
 
 // ─── Video Drafts ─────────────────────────────────────────────────────────────
 
+// The `targetPlatforms` json column can round-trip as a JSON string over the
+// mysql driver. These helpers guarantee it is ALWAYS a real string[] on read
+// and on write (missing/invalid -> []).
+function normalizeTargetPlatforms<T extends { targetPlatforms?: unknown }>(row: T): T {
+  const v = (row as { targetPlatforms?: unknown }).targetPlatforms;
+  if (!Array.isArray(v)) {
+    let arr: string[] = [];
+    if (typeof v === "string" && v.length > 0) {
+      try {
+        const parsed = JSON.parse(v);
+        arr = Array.isArray(parsed) ? parsed : [v];
+      } catch {
+        arr = [v];
+      }
+    }
+    (row as { targetPlatforms?: unknown }).targetPlatforms = arr;
+  }
+  return row;
+}
+
+function coerceTargetPlatformsForWrite<T extends { targetPlatforms?: unknown }>(data: T): T {
+  if (!("targetPlatforms" in (data as object))) return data;
+  const v = (data as { targetPlatforms?: unknown }).targetPlatforms;
+  if (Array.isArray(v)) return data;
+  let arr: string[] = [];
+  if (typeof v === "string" && v.length > 0) {
+    try {
+      const parsed = JSON.parse(v);
+      arr = Array.isArray(parsed) ? parsed : [v];
+    } catch {
+      arr = [v];
+    }
+  }
+  (data as { targetPlatforms?: unknown }).targetPlatforms = arr;
+  return data;
+}
+
 export async function createVideoDraft(data: InsertVideoDraft) {
   const db = await getDb();
   if (!db) throw new Error("DB unavailable");
-  const [result] = await db.insert(videoDrafts).values(data);
+  const [result] = await db.insert(videoDrafts).values(coerceTargetPlatformsForWrite({ ...data }));
   return result.insertId as number;
 }
 
@@ -189,29 +221,37 @@ export async function getVideoDraft(id: number, userId: number) {
   if (!db) return undefined;
   const result = await db.select().from(videoDrafts)
     .where(and(eq(videoDrafts.id, id), eq(videoDrafts.userId, userId))).limit(1);
-  return result.length > 0 ? result[0] : undefined;
+  return result.length > 0 ? normalizeTargetPlatforms(result[0]) : undefined;
+}
+
+export async function deleteVideoDraft(id: number, userId: number) {
+  const db = await getDb();
+  if (!db) return;
+  await db.delete(videoDrafts).where(and(eq(videoDrafts.id, id), eq(videoDrafts.userId, userId)));
 }
 
 export async function getUserVideoDrafts(userId: number) {
   const db = await getDb();
   if (!db) throw new Error("Database not initialized");
-  return db.select().from(videoDrafts)
+  const rows = await db.select().from(videoDrafts)
     .where(eq(videoDrafts.userId, userId))
     .orderBy(desc(videoDrafts.createdAt));
+  return rows.map(normalizeTargetPlatforms);
 }
 
 export async function getPendingReviewDrafts(userId: number) {
   const db = await getDb();
   if (!db) throw new Error("Database not initialized");
-  return db.select().from(videoDrafts)
+  const rows = await db.select().from(videoDrafts)
     .where(and(eq(videoDrafts.userId, userId), eq(videoDrafts.status, "pending_review")))
     .orderBy(desc(videoDrafts.createdAt));
+  return rows.map(normalizeTargetPlatforms);
 }
 
 export async function updateVideoDraft(id: number, userId: number, data: Partial<InsertVideoDraft>) {
   const db = await getDb();
   if (!db) return;
-  await db.update(videoDrafts).set(data).where(and(eq(videoDrafts.id, id), eq(videoDrafts.userId, userId)));
+  await db.update(videoDrafts).set(coerceTargetPlatformsForWrite({ ...data })).where(and(eq(videoDrafts.id, id), eq(videoDrafts.userId, userId)));
 }
 
 // ─── Social Connections ───────────────────────────────────────────────────────
@@ -225,15 +265,38 @@ export async function getUserSocialConnections(userId: number) {
 export async function upsertSocialConnection(data: InsertSocialConnection) {
   const db = await getDb();
   if (!db) return;
-  const existing = await db.select().from(socialConnections)
-    .where(and(eq(socialConnections.userId, data.userId), eq(socialConnections.platform, data.platform)))
-    .limit(1);
+  // One row per ACCOUNT (multiple accounts per platform allowed).
+  const key = data.externalId
+    ? eq(socialConnections.externalId, data.externalId)
+    : data.accountHandle ? eq(socialConnections.accountHandle, data.accountHandle) : null;
+  const where = key
+    ? and(eq(socialConnections.userId, data.userId), eq(socialConnections.platform, data.platform), key)
+    : and(eq(socialConnections.userId, data.userId), eq(socialConnections.platform, data.platform));
+  const existing = await db.select().from(socialConnections).where(where).limit(1);
+  // Reconnect: an old row for this platform saved without an account ID is replaced, not left beside the new one.
+  if (existing.length === 0 && data.externalId) {
+    existing.push(...await db.select().from(socialConnections)
+      .where(and(eq(socialConnections.userId, data.userId), eq(socialConnections.platform, data.platform), isNull(socialConnections.externalId))).limit(1));
+  }
   if (existing.length > 0) {
-    await db.update(socialConnections).set(data)
-      .where(and(eq(socialConnections.userId, data.userId), eq(socialConnections.platform, data.platform)));
+    await db.update(socialConnections).set(data).where(eq(socialConnections.id, existing[0].id));
   } else {
     await db.insert(socialConnections).values(data);
   }
+}
+
+export async function getSocialConnectionById(userId: number, id: number) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not initialized");
+  const rows = await db.select().from(socialConnections)
+    .where(and(eq(socialConnections.userId, userId), eq(socialConnections.id, id))).limit(1);
+  return rows[0] ?? null;
+}
+
+export async function deleteSocialConnectionById(userId: number, id: number) {
+  const db = await getDb();
+  if (!db) return;
+  await db.delete(socialConnections).where(and(eq(socialConnections.userId, userId), eq(socialConnections.id, id)));
 }
 
 export async function getSocialConnectionByPlatform(userId: number, platform: string) {
@@ -244,6 +307,8 @@ export async function getSocialConnectionByPlatform(userId: number, platform: st
     .limit(1);
   return rows[0] ?? null;
 }
+
+export async function getSocialConnections(userId: number) { const db = await getDb(); if (!db) throw new Error("Database not initialized"); return db.select().from(socialConnections).where(eq(socialConnections.userId, userId)); }
 
 export async function deleteSocialConnection(userId: number, platform: string) {
   const db = await getDb();
@@ -469,4 +534,45 @@ export async function unblockEntity(id: number) {
   const db = await getDb();
   if (!db) return;
   await db.delete(blockedEntities).where(eq(blockedEntities.id, id));
+}
+
+// --- Profile Scan (step 1) ---
+let _perfColsReady: Promise<void> | null = null;
+export async function ensurePostPerformanceColumns(): Promise<void> {
+  if (_perfColsReady) return _perfColsReady;
+  _perfColsReady = (async () => {
+    const db = await getDb(); if (!db) return;
+    for (const ddl of ["ALTER TABLE post_performance ADD COLUMN caption TEXT", "ALTER TABLE post_performance ADD COLUMN mediaType VARCHAR(32)", "ALTER TABLE post_performance ADD UNIQUE INDEX uq_ext (userId, platform, externalPostId)"]) {
+      try { await db.execute(sql.raw(ddl)); } catch { /* column already exists */ }
+    }
+  })();
+  return _perfColsReady;
+}
+let _creatorReady: Promise<void> | null = null;
+export async function ensureCreatorProfilesTable(): Promise<void> {
+  if (_creatorReady) return _creatorReady;
+  _creatorReady = (async () => {
+    const db = await getDb(); if (!db) return;
+    await db.execute(sql.raw("CREATE TABLE IF NOT EXISTS creator_profiles (id INT AUTO_INCREMENT PRIMARY KEY, userId INT NOT NULL UNIQUE, platform VARCHAR(64) NOT NULL DEFAULT \"instagram\", handle VARCHAR(255), sampleSize INT NOT NULL DEFAULT 0, profileData TEXT, lastScannedAt TIMESTAMP NULL, createdAt TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, updatedAt TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP)"));
+  })();
+  return _creatorReady;
+}
+export type PostPerformanceInsert = typeof postPerformance.$inferInsert;
+export async function upsertPostPerformance(row: PostPerformanceInsert): Promise<void> {
+  await ensurePostPerformanceColumns();
+  const db = await getDb(); if (!db) return;
+  const { id: _id, ...rest } = row as PostPerformanceInsert & { id?: number };
+  await db.insert(postPerformance).values(row).onDuplicateKeyUpdate({ set: rest });
+}
+export async function getCreatorProfile(userId: number) {
+  await ensureCreatorProfilesTable();
+  const db = await getDb(); if (!db) return null;
+  const rows = await db.select().from(creatorProfiles).where(eq(creatorProfiles.userId, userId)).limit(1);
+  return rows[0] ?? null;
+}
+export async function upsertCreatorProfile(row: { userId: number; platform: string; handle: string | null; sampleSize: number; profileData: string; lastScannedAt: Date }) {
+  await ensureCreatorProfilesTable();
+  const db = await getDb(); if (!db) return null;
+  await db.insert(creatorProfiles).values(row).onDuplicateKeyUpdate({ set: { platform: row.platform, handle: row.handle, sampleSize: row.sampleSize, profileData: row.profileData, lastScannedAt: row.lastScannedAt, updatedAt: new Date() } });
+  return getCreatorProfile(row.userId);
 }

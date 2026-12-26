@@ -145,7 +145,7 @@ export default function Home() {
         <div className="container flex items-center justify-between h-16">
           <div className="flex flex-col gap-0">
             <div className="flex items-center gap-2.5">
-              <img src="/manus-storage/post-logo-emblem_0a77316d.png" alt="Post" className="w-8 h-8 object-contain" />
+              <img src="/icons/post-192.png" alt="Post" className="w-8 h-8 object-contain" />
               <span className="font-heading font-bold text-xl text-foreground tracking-tight">POST</span>
             </div>
             <span className="text-[10px] text-muted-foreground/70 font-medium tracking-wide pl-0.5 leading-none">Your AI Posting Partner</span>
@@ -386,7 +386,7 @@ export default function Home() {
         <div className="container flex flex-col md:flex-row items-center justify-between gap-4">
           <div className="flex flex-col gap-0.5">
             <div className="flex items-center gap-2">
-              <img src="/manus-storage/post-logo-emblem_0a77316d.png" alt="Post" className="w-6 h-6 object-contain" />
+              <img src="/icons/post-192.png" alt="Post" className="w-6 h-6 object-contain" />
               <span className="font-heading font-bold text-sm tracking-tight">POST</span>
               <span className="text-muted-foreground text-xs ml-1">AI-Powered Content Platform</span>
             </div>

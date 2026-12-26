@@ -1,3 +1,4 @@
+import { getAccess } from "./billing";
 /**
  * Shopify OAuth — multi-tenant flow
  *
@@ -31,6 +32,12 @@ import {
   deactivateStaleProducts,
   upsertProduct,
 } from "./db";
+
+// Single source of truth: must share its host with the App URL registered in Shopify.
+export function shopifyRedirectUri(): string {
+  if (!ENV.shopifyAppUrl) throw new Error("SHOPIFY_APP_URL is not set");
+  return `${ENV.shopifyAppUrl}/api/shopify/callback`;
+}
 
 const SHOPIFY_NONCE_COOKIE = "shopify_oauth_nonce";
 const SHOPIFY_SHOP_COOKIE = "shopify_oauth_shop";
@@ -162,6 +169,7 @@ export function registerShopifyOAuthRoutes(app: Express) {
     } catch {
       return res.status(401).json({ error: "Authentication required" });
     }
+    if (!(await getAccess(user)).features.ecommerce) return res.status(403).json({ error: "upgrade_required" });
 
     const shop = (req.query.shop as string ?? "").trim().toLowerCase();
     if (!shop || !isValidShopDomain(shop)) {
@@ -177,7 +185,7 @@ export function registerShopifyOAuthRoutes(app: Express) {
     }
 
     const nonce = crypto.randomBytes(16).toString("hex");
-    const redirectUri = `${ENV.appBaseUrl}/api/shopify/callback`;
+    const redirectUri = shopifyRedirectUri();
     const scopes = "read_products";
 
     const authUrl =
@@ -197,7 +205,7 @@ export function registerShopifyOAuthRoutes(app: Express) {
     res.cookie(SHOPIFY_NONCE_COOKIE, nonce, cookieOpts);
     res.cookie(SHOPIFY_SHOP_COOKIE, shop, cookieOpts);
 
-    console.log(`[Shopify OAuth] Initiating for user ${user.id}, shop: ${shop}`);
+    console.log(`[Shopify OAuth] Initiating for user ${user.id}, shop: ${shop}, redirect_uri: ${redirectUri}`);
     return res.redirect(authUrl);
   });
 
@@ -225,9 +233,14 @@ export function registerShopifyOAuthRoutes(app: Express) {
     const cookies = parseCookieHeader(req.headers.cookie ?? "");
     const savedNonce = cookies[SHOPIFY_NONCE_COOKIE];
     const savedShop = cookies[SHOPIFY_SHOP_COOKIE];
-    if (!savedNonce || savedNonce !== state || savedShop !== shop) {
-      console.warn("[Shopify OAuth] Nonce mismatch or shop mismatch");
+    if (!savedNonce || savedNonce !== state) {
+      console.warn("[Shopify OAuth] Nonce mismatch");
       return res.redirect("/shoppable?error=invalid_state");
+    }
+    // The store the user typed (e.g. its display name) can differ from the permanent *.myshopify.com
+    // address Shopify returns. `shop` is covered by Shopify's HMAC (verified above), so use it.
+    if (savedShop && savedShop !== shop) {
+      console.log(`[Shopify OAuth] Store entered as ${savedShop}; Shopify returned its permanent address ${shop}, using that`);
     }
 
     res.clearCookie(SHOPIFY_NONCE_COOKIE, { path: "/" });
@@ -291,7 +304,8 @@ export function registerShopifyOAuthRoutes(app: Express) {
   app.get("/api/shopify/status", (_req: Request, res: Response) => {
     res.json({
       configured: shopifyAppConfigured(),
-      redirectUri: `${ENV.appBaseUrl}/api/shopify/callback`,
+      appUrl: ENV.shopifyAppUrl,
+      redirectUri: shopifyRedirectUri(),
       scopes: "read_products",
     });
   });

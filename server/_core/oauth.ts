@@ -1,65 +1,96 @@
-import { COOKIE_NAME, ONE_YEAR_MS, OAUTH_STATE_COOKIE, decodeOAuthState } from "@shared/const";
-import { parse as parseCookieHeader } from "cookie";
+import { COOKIE_NAME, ONE_YEAR_MS } from "@shared/const";
 import type { Express, Request, Response } from "express";
 import * as db from "../db";
-import { getSessionCookieOptions } from "./cookies";
+import { ENV } from "./env";
 import { sdk } from "./sdk";
 
-function getQueryParam(req: Request, key: string): string | undefined {
-  const value = req.query[key];
-  return typeof value === "string" ? value : undefined;
+// REMINDER: DO NOT HARDCODE THE URL, OR ADD ANY FALLBACKS OR REDIRECT URLS, THIS BREAKS THE AUTH
+// Emergent-managed Google Auth. The frontend redirects to
+// https://auth.emergentagent.com/?redirect=<origin>/dashboard and lands back
+// with #session_id=... . The client posts that session_id here; we exchange it
+// server-side for the user profile, create the user, and set our own JWT cookie.
+
+const SESSION_DATA_PATH = "/auth/v1/env/oauth/session-data";
+
+type EmergentSession = {
+  id: string;
+  email: string;
+  name: string;
+  picture?: string;
+  session_token: string;
+};
+
+function sessionCookieOptions() {
+  return {
+    httpOnly: true,
+    secure: true,
+    sameSite: "none" as const,
+    path: "/",
+    maxAge: ONE_YEAR_MS,
+  };
 }
 
 export function registerOAuthRoutes(app: Express) {
-  app.get("/api/oauth/callback", async (req: Request, res: Response) => {
-    const code = getQueryParam(req, "code");
-    const state = getQueryParam(req, "state");
-
-    if (!code || !state) {
-      res.status(400).json({ error: "code and state are required" });
-      return;
+  // Exchange an Emergent session_id for user info + set our session cookie.
+  app.post("/api/auth/session", async (req: Request, res: Response) => {
+    const sessionId =
+      (req.headers["x-session-id"] as string) ||
+      (req.body && (req.body.session_id as string)) ||
+      "";
+    if (!sessionId) {
+      return res.status(400).json({ error: "Missing session_id" });
     }
 
-    // CSRF guard: the nonce in `state` must match the one-time cookie that
-    // startLogin set in the browser that began this login. An attacker can
-    // forge `state`, but cannot plant this cookie in the victim's browser.
-    const { nonce } = decodeOAuthState(state);
-    const expectedNonce = parseCookieHeader(req.headers.cookie ?? "")[OAUTH_STATE_COOKIE];
-    if (!nonce || nonce !== expectedNonce) {
-      res.status(403).json({ error: "invalid oauth state" });
-      return;
+    let profile: EmergentSession;
+    try {
+      const resp = await fetch(`${ENV.emergentAuthUrl}${SESSION_DATA_PATH}`, {
+        headers: { "X-Session-ID": sessionId },
+      });
+      if (!resp.ok) {
+        const text = await resp.text().catch(() => resp.statusText);
+        console.error("[Auth] session-data failed:", resp.status, text);
+        return res.status(401).json({ error: "Invalid session" });
+      }
+      profile = (await resp.json()) as EmergentSession;
+    } catch (err) {
+      console.error("[Auth] session-data error:", err);
+      return res.status(502).json({ error: "Auth backend unavailable" });
     }
-    res.clearCookie(OAUTH_STATE_COOKIE, { path: "/", secure: true, sameSite: "none" });
+
+    if (!profile.id) return res.status(400).json({ error: "Malformed profile" });
 
     try {
-      const tokenResponse = await sdk.exchangeCodeForToken(code, state);
-      const userInfo = await sdk.getUserInfo(tokenResponse.accessToken);
-
-      if (!userInfo.openId) {
-        res.status(400).json({ error: "openId missing from user info" });
-        return;
-      }
-
       await db.upsertUser({
-        openId: userInfo.openId,
-        name: userInfo.name || null,
-        email: userInfo.email ?? null,
-        loginMethod: userInfo.loginMethod ?? userInfo.platform ?? null,
+        openId: profile.id,
+        name: profile.name || null,
+        email: profile.email ?? null,
+        loginMethod: "google",
         lastSignedIn: new Date(),
       });
-
-      const sessionToken = await sdk.createSessionToken(userInfo.openId, {
-        name: userInfo.name || "",
-        expiresInMs: ONE_YEAR_MS,
-      });
-
-      const cookieOptions = getSessionCookieOptions(req);
-      res.cookie(COOKIE_NAME, sessionToken, { ...cookieOptions, maxAge: ONE_YEAR_MS });
-
-      res.redirect(302, "/");
-    } catch (error) {
-      console.error("[OAuth] Callback failed", error);
-      res.status(500).json({ error: "OAuth callback failed" });
+    } catch (err) {
+      console.error("[Auth] upsertUser failed:", err);
+      return res.status(500).json({ error: "Failed to persist user" });
     }
+
+    const token = await sdk.createSessionToken(profile.id, { name: profile.name || "" });
+    res.cookie(COOKIE_NAME, token, sessionCookieOptions());
+
+    const user = await db.getUserByOpenId(profile.id);
+    return res.json({ user });
+  });
+
+  // Return the currently authenticated user (or 401).
+  app.get("/api/auth/me", async (req: Request, res: Response) => {
+    try {
+      const user = await sdk.authenticateRequest(req);
+      return res.json({ user });
+    } catch {
+      return res.status(401).json({ error: "Not authenticated" });
+    }
+  });
+
+  app.post("/api/auth/logout", (_req: Request, res: Response) => {
+    res.clearCookie(COOKIE_NAME, { path: "/", secure: true, sameSite: "none" });
+    return res.json({ success: true });
   });
 }

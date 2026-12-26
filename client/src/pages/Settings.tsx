@@ -1,3 +1,4 @@
+import { topLevelRedirect } from "@/lib/utils";
 import AppLayout from "@/components/AppLayout";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -15,10 +16,13 @@ import { Link } from "wouter";
 import { format } from "date-fns";
 import { useState } from "react";
 import { Input } from "@/components/ui/input";
+import { BrandSettingsCard } from "@/components/BrandSettingsCard";
+import { OAuthUrlsPanel } from "@/components/OAuthUrlsPanel";
 export default function Settings() {
   const { user } = useAuth();
   const { data: subData } = trpc.subscription.getMyTier.useQuery();
-  const tier = subData?.tier ?? "starter";
+  const tier = subData?.tier ?? "free";
+  const isPaid = tier === "starter" || tier === "pro";
   const isSuperAdmin = subData?.isSuperAdmin ?? false;
 
   const { data: shopifyStatus, isLoading: shopifyStatusLoading, refetch: refetchShopifyStatus } =
@@ -26,8 +30,6 @@ export default function Settings() {
   const [shopDomain, setShopDomain] = useState("");
   const [connectingShopify, setConnectingShopify] = useState(false);
 
-  // Brand Profile
-  const { data: brandProfile, isLoading: brandProfileLoading } = trpc.onboarding.getProfile.useQuery();
 
   function handleShopifyConnect() {
     const raw = shopDomain.trim().toLowerCase();
@@ -37,7 +39,7 @@ export default function Settings() {
       return;
     }
     setConnectingShopify(true);
-    window.location.href = `/api/shopify/connect?shop=${encodeURIComponent(domain)}`;
+    topLevelRedirect(`${import.meta.env.BASE_URL}api/shopify/connect?shop=${encodeURIComponent(domain)}`);
   }
 
   function copyToClipboard(text: string) {
@@ -47,20 +49,20 @@ export default function Settings() {
   // Invoice history — only fetched for paying subscribers
   const { data: invoiceData, isLoading: invoicesLoading } = trpc.stripe.getInvoices.useQuery(
     undefined,
-    { enabled: !isSuperAdmin && (tier === "pro" || tier === "top_tier") }
+    { enabled: !isSuperAdmin && isPaid }
   );
 
   const tierLabel =
     isSuperAdmin ? "Super Admin" :
-    tier === "top_tier" ? "Top Tier" :
-    tier === "pro" ? "Pro" : "Starter";
+    tier === "pro" ? "Pro" :
+    tier === "starter" ? "Starter" : "Free";
 
   const tierColor =
     isSuperAdmin
       ? "bg-yellow-500/20 text-yellow-400 border-yellow-500/30"
-      : tier === "top_tier"
-      ? "bg-chart-3/20 text-chart-3 border-chart-3/30"
       : tier === "pro"
+      ? "bg-chart-3/20 text-chart-3 border-chart-3/30"
+      : tier === "starter"
       ? "bg-primary/20 text-primary border-primary/30"
       : "bg-muted text-muted-foreground border-border";
 
@@ -82,11 +84,11 @@ export default function Settings() {
   const planDescription =
     isSuperAdmin
       ? "Unlimited lifetime access · All features · No billing"
+      : tier === "free"
+      ? `5 video edits/month (${subData?.editsUsed ?? 0} used) · No scheduling or auto-posting`
       : tier === "starter"
-      ? "5 AI drafts/month · No social posting"
-      : tier === "pro"
-      ? "50 AI drafts/month · 3 platform connections · Scheduling"
-      : "Unlimited drafts · 6 platforms · Shoppable video · Shopify sync";
+      ? "30 edits/month · Scheduling · Social posting"
+      : "Everything · 100 edits/month · Shoppable video · Shopify sync";
 
   return (
     <AppLayout>
@@ -107,70 +109,7 @@ export default function Settings() {
               Brand Profile
             </h2>
           </div>
-          <Card className="bg-card border-border">
-            <CardContent className="pt-5 space-y-0">
-              {brandProfileLoading ? (
-                <p className="text-sm text-muted-foreground py-3">Loading brand profile…</p>
-              ) : brandProfile ? (
-                <>
-                  <div className="flex items-center justify-between py-3">
-                    <div className="flex items-center gap-2.5 text-sm text-muted-foreground">
-                      <Target className="w-3.5 h-3.5 shrink-0" />
-                      <span>Niche</span>
-                    </div>
-                    <span className="text-sm font-medium">{brandProfile.niche ?? "Not set"}</span>
-                  </div>
-                  <Separator />
-                  <div className="flex items-center justify-between py-3">
-                    <div className="flex items-center gap-2.5 text-sm text-muted-foreground">
-                      <Megaphone className="w-3.5 h-3.5 shrink-0" />
-                      <span>Brand Voice</span>
-                    </div>
-                    <span className="text-sm font-medium truncate max-w-[200px]">{brandProfile.brandVoice ?? "Not set"}</span>
-                  </div>
-                  <Separator />
-                  <div className="flex items-center justify-between py-3">
-                    <div className="flex items-center gap-2.5 text-sm text-muted-foreground">
-                      <User className="w-3.5 h-3.5 shrink-0" />
-                      <span>Target Audience</span>
-                    </div>
-                    <span className="text-sm font-medium truncate max-w-[200px]">{brandProfile.targetAudience ?? "Not set"}</span>
-                  </div>
-                  <Separator />
-                  <div className="flex items-center justify-between py-3">
-                    <div className="flex items-center gap-2.5 text-sm text-muted-foreground">
-                      <Zap className="w-3.5 h-3.5 shrink-0" />
-                      <span>Content Goals</span>
-                    </div>
-                    <span className="text-sm font-medium truncate max-w-[200px]">{brandProfile.contentGoals ?? "Not set"}</span>
-                  </div>
-                  <Separator />
-                  <div className="py-3">
-                    <Link href="/onboarding">
-                      <Button size="sm" variant="outline" className="w-full">
-                        <Sparkles className="w-3.5 h-3.5 mr-2" />
-                        Edit Brand Profile
-                      </Button>
-                    </Link>
-                  </div>
-                </>
-              ) : (
-                <div className="py-4 text-center">
-                  <Sparkles className="w-8 h-8 text-muted-foreground/20 mx-auto mb-2" />
-                  <p className="text-sm text-muted-foreground mb-3">No brand profile set up yet</p>
-                  <p className="text-xs text-muted-foreground/60 mb-4">
-                    Your brand profile powers all AI-generated content — hooks, scripts, captions, and video packages are personalized to your niche and voice.
-                  </p>
-                  <Link href="/onboarding">
-                    <Button size="sm" className="glow-violet">
-                      <Sparkles className="w-3.5 h-3.5 mr-2" />
-                      Set Up Brand Profile
-                    </Button>
-                  </Link>
-                </div>
-              )}
-            </CardContent>
-          </Card>
+          <BrandSettingsCard />
         </section>
 
         {/* ── SECTION 1: Profile ─────────────────────────────────────────── */}
@@ -238,12 +177,12 @@ export default function Settings() {
               <Separator />
 
               {/* Upgrade CTA — hidden for super_admin and top_tier */}
-              {!isSuperAdmin && tier !== "top_tier" && (
+              {!isSuperAdmin && tier !== "pro" && (
                 <div className="flex items-center justify-between">
                   <div>
                     <p className="text-sm font-medium">Upgrade Your Plan</p>
                     <p className="text-xs text-muted-foreground mt-0.5">
-                      Unlock social posting, scheduling, and shoppable video.
+                      Unlock more edits, scheduling, and Shopify features.
                     </p>
                   </div>
                   <Button asChild size="sm" className="glow-violet shrink-0">
@@ -256,9 +195,9 @@ export default function Settings() {
               )}
 
               {/* Stripe Customer Portal — only shown for paying subscribers */}
-              {!isSuperAdmin && (tier === "pro" || tier === "top_tier") && (
+              {!isSuperAdmin && isPaid && (
                 <>
-                  {!isSuperAdmin && tier !== "top_tier" && <Separator />}
+                  {tier !== "pro" && <Separator />}
                   <div className="rounded-xl border border-primary/20 bg-primary/5 p-4 space-y-3">
                     <div className="flex items-center gap-2">
                       <ReceiptText className="w-4 h-4 text-primary shrink-0" />
@@ -313,7 +252,7 @@ export default function Settings() {
                 </div>
               )}
               {/* Invoice History — shown for Pro and Top Tier subscribers */}
-              {!isSuperAdmin && (tier === "pro" || tier === "top_tier") && (
+              {!isSuperAdmin && isPaid && (
                 <>
                   <Separator />
                   <div className="pt-1">
@@ -405,7 +344,7 @@ export default function Settings() {
                 <div>
                   <p className="text-sm font-medium">Authentication Method</p>
                   <p className="text-xs text-muted-foreground mt-0.5">
-                    Signed in via Manus OAuth. Session is secured with an HTTP-only cookie.
+                    Signed in with your Google account. Session is secured with an HTTP-only cookie.
                   </p>
                 </div>
                 <Badge className="text-xs bg-chart-2/20 text-chart-2 border-chart-2/30">
@@ -487,15 +426,15 @@ export default function Settings() {
                     </div>
                     <ol className="text-xs text-muted-foreground space-y-2 list-decimal list-inside leading-relaxed">
                       <li>Go to <a href="https://partners.shopify.com/organizations" target="_blank" rel="noopener noreferrer" className="text-primary hover:underline">partners.shopify.com</a> → Apps → <strong>Create App</strong>.</li>
-                      <li>Set <strong>App URL</strong> to: <code className="bg-muted px-1 py-0.5 rounded text-[10px]">https://ai-videopst-jjxu76hj.manus.space</code></li>
+                      <li>Set <strong>App URL</strong> to: <code className="bg-muted px-1 py-0.5 rounded text-[10px]">{shopifyStatus?.appUrl}</code></li>
                       <li>
                         Add this <strong>Allowed Redirect URL</strong>:
                         <div className="flex items-center gap-2 mt-1">
                           <code className="bg-muted px-1.5 py-1 rounded text-[10px] flex-1 break-all">
-                            {shopifyStatus?.redirectUri ?? "https://ai-videopst-jjxu76hj.manus.space/api/shopify/callback"}
+                            {shopifyStatus?.redirectUri ?? ""}
                           </code>
                           <Button variant="ghost" size="sm" className="h-6 w-6 p-0 shrink-0"
-                            onClick={() => copyToClipboard(shopifyStatus?.redirectUri ?? "https://ai-videopst-jjxu76hj.manus.space/api/shopify/callback")}>
+                            onClick={() => copyToClipboard(shopifyStatus?.redirectUri ?? "")}>
                             <Copy className="w-3 h-3" />
                           </Button>
                         </div>
@@ -506,6 +445,14 @@ export default function Settings() {
                       One-time action. Once set, every account connects their own store independently — no cross-account permission sharing.
                     </p>
                   </div>
+                )}
+                {shopifyStatus && (
+                  <OAuthUrlsPanel
+                    appUrl={shopifyStatus.appUrl}
+                    redirectUri={shopifyStatus.redirectUri}
+                    clientIdHint={shopifyStatus.clientIdHint}
+                    socialCallbacks={shopifyStatus.socialCallbacks}
+                  />
                 )}
                 <Separator />
                 <div>
