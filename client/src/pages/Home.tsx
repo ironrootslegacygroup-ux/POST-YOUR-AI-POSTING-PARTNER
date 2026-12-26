@@ -64,54 +64,37 @@ const FEATURES = [
 
 const TIERS = [
   {
-    name: "Starter",
-    price: "$0",
-    period: "forever",
-    description: "For creators just getting started with AI video automation.",
-    features: [
-      "5 AI-generated drafts/month",
-      "Video upload & ingestion",
-      "AI script & caption generation",
-      "HITL review queue",
-      "Local file download",
-      "AI thumbnail generation",
-    ],
-    locked: ["Social platform posting", "Scheduling", "Analytics", "Shoppable video"],
-    cta: "Get Started Free",
-    highlight: false,
-  },
-  {
-    name: "Pro",
-    price: "$49",
+    name: "Creator",
+    price: "$79",
     period: "/month",
     description: "For professional creators who need full automation and posting.",
     features: [
       "50 AI-generated drafts/month",
-      "Everything in Starter",
+      "Video upload & ingestion", "AI script & caption generation",
       "Social platform connections (3)",
       "Automated multi-platform posting",
       "Video scheduling with cron",
       "Performance analytics",
     ],
     locked: ["Shoppable video", "Shopify sync", "Product tagging"],
-    cta: "Start Pro Trial",
+    cta: "Start Creator Trial",
     highlight: true,
   },
   {
-    name: "Top Tier",
-    price: "$149",
+    name: "Business",
+    price: "$179",
     period: "/month",
     description: "For brands and agencies running content-to-commerce pipelines.",
     features: [
       "Unlimited AI-generated drafts",
-      "Everything in Pro",
+      "Everything in Creator",
       "All 6 social platforms",
       "Shoppable video engine",
       "Shopify catalog sync",
       "Product tagging & buy overlays",
     ],
     locked: [],
-    cta: "Go Top Tier",
+    cta: "Start Business Trial",
     highlight: false,
   },
 ];
@@ -312,9 +295,9 @@ export default function Home() {
             <h2 className="font-heading text-4xl font-bold mb-4">
               Simple, <span className="gradient-text">Transparent Pricing</span>
             </h2>
-            <p className="text-muted-foreground text-lg">Start free. Scale as you grow.</p>
+            <Badge className="mb-4 bg-primary/10 text-primary border-primary/20 px-4 py-1.5">First 20 sign-ups get 30 days free</Badge><p className="text-muted-foreground text-lg">Creator $79/mo · Business $179/mo. First 20 sign-ups get 30 days free.</p>
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6 max-w-5xl mx-auto">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6 max-w-4xl mx-auto">
             {TIERS.map((tier) => (
               <div
                 key={tier.name}
