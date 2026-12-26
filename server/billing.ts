@@ -124,14 +124,14 @@ export async function consumeEdit(user: User) {
   const db = await getDb();
   if (!db) return;
   const m = monthKey();
-  const bump = { editMonth: m, editCount: sql`IF(${users.editMonth} = ${m}, ${users.editCount} + 1, 1)` };
+  const bump = { editMonth: m, editCount: sql`CASE WHEN ${users.editMonth} = ${m} THEN ${users.editCount} + 1 ELSE 1 END` };
   if (a.editLimit === null) {
     await db.update(users).set(bump).where(eq(users.id, user.id));
     return;
   }
-  const [res] = await db.update(users).set(bump).where(and(
+  const res = await db.update(users).set(bump).where(and(
     eq(users.id, user.id),
     or(isNull(users.editMonth), ne(users.editMonth, m), lt(users.editCount, a.editLimit)),
   ));
-  if (!(res as { affectedRows?: number }).affectedRows) throw upgradeError("edit", "limit", a.tier);
+  if (!(res as { rowCount?: number }).rowCount) throw upgradeError("edit", "limit", a.tier);
 }

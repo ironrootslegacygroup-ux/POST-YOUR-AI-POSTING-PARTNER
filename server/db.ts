@@ -1,5 +1,6 @@
 import { and, desc, eq, gte, isNull, lte, or, sql } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/mysql2";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { Pool } from "pg";
 import {
   type InsertBrandProfile,
   type InsertPostAnalytic,
@@ -34,7 +35,7 @@ let _db: ReturnType<typeof drizzle> | null = null;
 export async function getDb() {
   if (!_db && process.env.DATABASE_URL) {
     try {
-      _db = drizzle(process.env.DATABASE_URL);
+      const url = process.env.DATABASE_URL; _db = drizzle(new Pool({ connectionString: url, max: 5, ssl: url.includes("supabase") || url.includes("sslmode=require") ? { rejectUnauthorized: false } : undefined }));
     } catch (error) {
       console.warn("[Database] Failed to connect:", error);
       _db = null;
@@ -78,7 +79,7 @@ export async function upsertUser(user: InsertUser): Promise<void> {
     }
     if (!values.lastSignedIn) values.lastSignedIn = new Date();
     if (Object.keys(updateSet).length === 0) updateSet.lastSignedIn = new Date();
-    await db.insert(users).values(values).onDuplicateKeyUpdate({ set: updateSet });
+    await db.insert(users).values(values).onConflictDoUpdate({ target: users.openId, set: updateSet });
   } catch (error) {
     console.error("[Database] Failed to upsert user:", error);
     throw error;
@@ -141,7 +142,7 @@ export async function upsertBrandProfile(profile: InsertBrandProfile) {
 export async function createVideoIngestion(data: InsertVideoIngestion) {
   const db = await getDb();
   if (!db) throw new Error("DB unavailable");
-  const [result] = await db.insert(videoIngestions).values(data);
+  const [result] = await db.insert(videoIngestions).values(data).returning({ insertId: videoIngestions.id });
   return result.insertId as number;
 }
 
@@ -212,7 +213,7 @@ function coerceTargetPlatformsForWrite<T extends { targetPlatforms?: unknown }>(
 export async function createVideoDraft(data: InsertVideoDraft) {
   const db = await getDb();
   if (!db) throw new Error("DB unavailable");
-  const [result] = await db.insert(videoDrafts).values(coerceTargetPlatformsForWrite({ ...data }));
+  const [result] = await db.insert(videoDrafts).values(coerceTargetPlatformsForWrite({ ...data })).returning({ insertId: videoDrafts.id });
   return result.insertId as number;
 }
 
@@ -322,7 +323,7 @@ export async function deleteSocialConnection(userId: number, platform: string) {
 export async function createScheduledPost(data: InsertScheduledPost) {
   const db = await getDb();
   if (!db) throw new Error("DB unavailable");
-  const [result] = await db.insert(scheduledPosts).values(data);
+  const [result] = await db.insert(scheduledPosts).values(data).returning({ insertId: scheduledPosts.id });
   return result.insertId as number;
 }
 
@@ -553,7 +554,7 @@ export async function ensureCreatorProfilesTable(): Promise<void> {
   if (_creatorReady) return _creatorReady;
   _creatorReady = (async () => {
     const db = await getDb(); if (!db) return;
-    await db.execute(sql.raw("CREATE TABLE IF NOT EXISTS creator_profiles (id INT AUTO_INCREMENT PRIMARY KEY, userId INT NOT NULL UNIQUE, platform VARCHAR(64) NOT NULL DEFAULT \"instagram\", handle VARCHAR(255), sampleSize INT NOT NULL DEFAULT 0, profileData TEXT, lastScannedAt TIMESTAMP NULL, createdAt TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, updatedAt TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP)"));
+    await db.execute(sql.raw("CREATE TABLE IF NOT EXISTS creator_profiles (id SERIAL PRIMARY KEY, \"userId\" INT NOT NULL UNIQUE, platform VARCHAR(64) NOT NULL DEFAULT 'instagram', handle VARCHAR(255), \"sampleSize\" INT NOT NULL DEFAULT 0, \"profileData\" TEXT, \"lastScannedAt\" TIMESTAMP, \"createdAt\" TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, \"updatedAt\" TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"));
   })();
   return _creatorReady;
 }
@@ -562,7 +563,7 @@ export async function upsertPostPerformance(row: PostPerformanceInsert): Promise
   await ensurePostPerformanceColumns();
   const db = await getDb(); if (!db) return;
   const { id: _id, ...rest } = row as PostPerformanceInsert & { id?: number };
-  await db.insert(postPerformance).values(row).onDuplicateKeyUpdate({ set: rest });
+  await db.insert(postPerformance).values(row).onConflictDoUpdate({ target: [postPerformance.userId, postPerformance.platform, postPerformance.externalPostId], set: rest });
 }
 export async function getCreatorProfile(userId: number) {
   await ensureCreatorProfilesTable();
@@ -573,6 +574,6 @@ export async function getCreatorProfile(userId: number) {
 export async function upsertCreatorProfile(row: { userId: number; platform: string; handle: string | null; sampleSize: number; profileData: string; lastScannedAt: Date }) {
   await ensureCreatorProfilesTable();
   const db = await getDb(); if (!db) return null;
-  await db.insert(creatorProfiles).values(row).onDuplicateKeyUpdate({ set: { platform: row.platform, handle: row.handle, sampleSize: row.sampleSize, profileData: row.profileData, lastScannedAt: row.lastScannedAt, updatedAt: new Date() } });
+  await db.insert(creatorProfiles).values(row).onConflictDoUpdate({ target: creatorProfiles.userId, set: { platform: row.platform, handle: row.handle, sampleSize: row.sampleSize, profileData: row.profileData, lastScannedAt: row.lastScannedAt, updatedAt: new Date() } });
   return getCreatorProfile(row.userId);
 }

@@ -60,7 +60,7 @@ export const captureRouter = router({
       info = p.info;
     }
     const d = await db();
-    const r = await d.insert(captureSources).values({ userId: ctx.user.id, label: input.label, sourceType: input.sourceType, connection: input.connection, mode: "session", streamUrl, status: "connected" });
+    const r = await d.insert(captureSources).values({ userId: ctx.user.id, label: input.label, sourceType: input.sourceType, connection: input.connection, mode: "session", streamUrl, status: "connected" }).returning({ insertId: captureSources.id });
     return { id: (r as unknown as [{ insertId: number }])[0].insertId, info };
   }),
 

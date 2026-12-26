@@ -12,12 +12,12 @@ import { buildMonthlyCoreReview, detectStyleDrop, getDueScans, resolveScanCadenc
 async function db() { const d = await getDb(); if (!d) throw new Error("Database unavailable"); return d; }
 export async function ensureNiche(d: any, selection: string) {
   const [r] = routeCreatorNiches([selection]);
-  await d.insert(niches).values({ slug: r.slug, name: r.name, isSeed: r.isSeed }).onDuplicateKeyUpdate({ set: { name: r.name } });
+  await d.insert(niches).values({ slug: r.slug, name: r.name, isSeed: r.isSeed }).onConflictDoUpdate({ target: niches.slug, set: { name: r.name } });
   const [row] = await d.select().from(niches).where(eq(niches.slug, r.slug)).limit(1);
   return row;
 }
 async function seedRegistry(d: any) {
-  for (const n of SEEDED_NICHES) await d.insert(niches).values({ slug: n.slug, name: n.name, description: n.description, isSeed: true }).onDuplicateKeyUpdate({ set: { name: n.name } });
+  for (const n of SEEDED_NICHES) await d.insert(niches).values({ slug: n.slug, name: n.name, description: n.description, isSeed: true }).onConflictDoUpdate({ target: niches.slug, set: { name: n.name } });
   const existing = await d.select().from(competitorApps).limit(1);
   if (!existing.length) for (const a of SEEDED_COMPETITOR_APPS) await d.insert(competitorApps).values({ name: a.name, url: a.url, notes: a.notes });
 }
@@ -61,7 +61,7 @@ export const nicheScanRouter = router({
       const [conn] = await d.select().from(socialConnections)
         .where(and(eq(socialConnections.userId, ctx.user.id), eq(socialConnections.platform, "instagram"))).limit(1);
       if (!conn?.externalId || !conn?.accessToken) throw new Error("Connect Instagram Business/Creator first; Business Discovery needs your IG business id + token");
-      const [run] = await d.insert(competitorScanRuns).values({ nicheId: n.id, source: "ig_business_discovery", accountHandle: handle, requestedByUserId: ctx.user.id, status: "running", cycleKind, cycleKey, origin: acct?.origin || null, isRepeatFromPreviousCycle: isRepeat }).$returningId();
+      const [run] = await d.insert(competitorScanRuns).values({ nicheId: n.id, source: "ig_business_discovery", accountHandle: handle, requestedByUserId: ctx.user.id, status: "running", cycleKind, cycleKey, origin: acct?.origin || null, isRepeatFromPreviousCycle: isRepeat }).returning({ id: competitorScanRuns.id });
       try {
         const rows = await fetchBusinessDiscovery({ igBusinessId: conn.externalId, username: handle, accessToken: conn.accessToken });
         for (const r of rows) await d.insert(competitorMediaMetrics).values({ runId: run.id, nicheId: n.id, platform: r.platform, accountHandle: r.accountHandle, mediaId: r.mediaId, permalink: r.permalink, mediaType: r.mediaType, caption: r.caption, postedAt: r.postedAt, likeCount: r.likeCount, commentsCount: r.commentsCount, viewCount: r.viewCount, followersCount: r.followersCount, source: r.source, scannedAt: r.scannedAt });
@@ -77,13 +77,13 @@ export const nicheScanRouter = router({
   addTikTokManual: protectedProcedure.input(z.object({ niche: z.string(), url: z.string().optional(), screenshotNote: z.string().optional(), handle: z.string().optional(), likeCount: z.number().int().nonnegative().optional(), commentsCount: z.number().int().nonnegative().optional(), viewCount: z.number().int().nonnegative().optional() }))
     .mutation(async ({ ctx, input }) => { const d = await db(); const n = await ensureNiche(d, input.niche);
       const r = validateTikTokManual(input);
-      const [run] = await d.insert(competitorScanRuns).values({ nicheId: n.id, source: "tiktok_manual", accountHandle: r.accountHandle, requestedByUserId: ctx.user.id, status: "complete", mediaCount: 1, finishedAt: new Date() }).$returningId();
+      const [run] = await d.insert(competitorScanRuns).values({ nicheId: n.id, source: "tiktok_manual", accountHandle: r.accountHandle, requestedByUserId: ctx.user.id, status: "complete", mediaCount: 1, finishedAt: new Date() }).returning({ id: competitorScanRuns.id });
       await d.insert(competitorMediaMetrics).values({ runId: run.id, nicheId: n.id, platform: r.platform, accountHandle: r.accountHandle, permalink: r.permalink, mediaType: r.mediaType, caption: r.caption, likeCount: r.likeCount, commentsCount: r.commentsCount, viewCount: r.viewCount, source: r.source, scannedAt: r.scannedAt });
       return { runId: run.id, niche: n.slug, layer: "testing" as const }; }),
   // Scan-derived rules enter TESTING only; never auto-activate.
   createTestingCandidate: protectedProcedure.input(z.object({ niche: z.string().nullable().optional(), rule: z.string().min(8), category: z.string().optional(), evidence: z.object({ mediaCount: z.number(), accountCount: z.number(), nicheCount: z.number(), runIds: z.array(z.number()).optional(), source: z.string().optional(), measuredAt: z.string().optional(), metricSummary: z.string().optional() }) }))
     .mutation(async ({ input }) => { const d = await db(); const n = input.niche ? await ensureNiche(d, input.niche) : null;
-      const [row] = await d.insert(testingRuleCandidates).values({ nicheId: n?.id ?? null, rule: input.rule, category: input.category ?? "format", evidence: input.evidence, status: "testing" }).$returningId();
+      const [row] = await d.insert(testingRuleCandidates).values({ nicheId: n?.id ?? null, rule: input.rule, category: input.category ?? "format", evidence: input.evidence, status: "testing" }).returning({ id: testingRuleCandidates.id });
       return { id: row.id, status: "testing" as const, pooled: !n }; }),
   testingCandidates: protectedProcedure.query(async () => { const d = await db();
     return d.select().from(testingRuleCandidates).orderBy(desc(testingRuleCandidates.id)).limit(100); }),
@@ -93,7 +93,7 @@ export const nicheScanRouter = router({
       if (!c) throw new Error("Candidate not found");
       const gate = canPromoteToCore({ rule: c.rule, category: c.category, nicheId: c.nicheId, status: c.status, evidence: c.evidence as any });
       if (!gate.ok) throw new Error(`Promotion blocked: ${gate.reasons.join("; ")}`);
-      const [rule] = await d.insert(viralityCoreRules).values({ rule: c.rule, category: c.category, source: "core" as any, isActive: true }).$returningId();
+      const [rule] = await d.insert(viralityCoreRules).values({ rule: c.rule, category: c.category, source: "core" as any, isActive: true }).returning({ id: viralityCoreRules.id });
       await d.update(testingRuleCandidates).set({ status: "promoted", promotedRuleId: rule.id }).where(eq(testingRuleCandidates.id, c.id));
       return { promotedRuleId: rule.id }; }),
   // Scan cadence (Dec 23): daily competitor+own, weekly rollup, monthly core review.
