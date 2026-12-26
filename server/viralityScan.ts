@@ -68,7 +68,7 @@ export async function purgeExpiredConversations(): Promise<number> {
   if (!db) return 0;
   const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000);
   const r = await db.delete(chatMessages).where(lt(chatMessages.createdAt, cutoff));
-  return (r as unknown as { rowCount?: number }[])?.[0]?.rowCount ?? 0;
+  return (r as unknown as { rowCount?: number })?.rowCount ?? 0;
 }
 
 // ── Automatic refresh: first scan on first load, then every 24h (cron + self-heal) ──
