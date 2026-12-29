@@ -21,21 +21,21 @@ const TIERS = [
   },
   {
     id: "starter" as const,
-    name: "Starter",
-    price: "$49",
+    name: "Creator",
+    price: "$79",
     period: "/month",
     description: "For creators posting every day.",
-    features: ["30 video edits per month", "Everything in Free", "Scheduling (2 posts/day/platform)", "Social posting & auto-post", "Analytics"],
+    features: ["30 video edits per month", "500 chat messages per month", "Everything in Free", "Scheduling (2 posts/day/platform)", "Social posting & auto-post", "Analytics"],
     locked: ["E-commerce & Shopify"],
     highlight: true,
   },
   {
     id: "pro" as const,
-    name: "Pro",
-    price: "$149",
+    name: "Business",
+    price: "$179",
     period: "/month",
     description: "Everything POST can do, including commerce.",
-    features: ["100 video edits per month", "Everything in Starter", "Shoppable video engine", "Shopify catalog sync", "Product tagging & product videos"],
+    features: ["100 video edits per month", "1,500 chat messages per month", "Everything in Creator", "Shoppable video engine", "Shopify catalog sync", "Product tagging & product videos"],
     locked: [],
     highlight: false,
   },
@@ -48,7 +48,7 @@ export default function Pricing() {
   const confirm = trpc.stripe.confirmCheckout.useMutation({
     onSuccess: (a) => {
       refetch();
-      if (a.tier !== "free") toast.success(`You're on ${a.tier === "pro" ? "Pro" : "Starter"} — everything is unlocked.`);
+      if (a.tier !== "free") toast.success(a.packCredited ? "Pack credited — bonus added to your account." : `You're on ${a.tier === "pro" ? "Business" : "Creator"} — everything is unlocked.`);
       else toast.info("Payment received — Stripe is still confirming your subscription. This updates automatically.");
       window.history.replaceState({}, "", "/pricing");
     },
@@ -82,6 +82,19 @@ export default function Pricing() {
       }
     },
   });
+
+  const { data: packData } = trpc.stripe.listPacks.useQuery(undefined, { enabled: isAuthenticated });
+  const packCheckout = trpc.stripe.createPackCheckout.useMutation({
+    onSuccess: (data) => {
+      if (data.isSuperAdmin) { toast.success("You already have unlimited super admin access!"); return; }
+      if (data.url) window.location.href = data.url;
+    },
+    onError: (err) => toast.error(err.message || "Pack checkout failed. Please try again."),
+  });
+  const buyPack = (packId: string) => {
+    if (!isAuthenticated) { startLogin(); return; }
+    packCheckout.mutate({ packId });
+  };
 
   const currentTier = subData?.tier ?? "free";
   const rank = { free: 0, starter: 1, pro: 2 };
@@ -153,6 +166,30 @@ export default function Pricing() {
               </div>
             );
           })}
+        </div>
+
+        <div className="mt-12">
+          <h2 className="font-heading text-2xl font-bold">Need more? Add a fair pack</h2>
+          <p className="text-muted-foreground mt-2">
+            One-time, no subscription. Bonus credits carry over month to month.
+            {packData && (packData.chatBonus > 0 || packData.editBonus > 0) &&
+              ` You have ${packData.chatBonus} bonus chat messages and ${packData.editBonus} bonus edits.`}
+          </p>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 mt-6">
+            {(packData?.packs ?? []).map((pack) => (
+              <div key={pack.id} className="rounded-2xl p-5 border border-border bg-card" data-testid={`pack-card-${pack.id}`}>
+                <div className="flex items-baseline gap-1 mb-1">
+                  <span className="font-heading text-2xl font-bold">${(pack.amountCents / 100).toFixed(0)}</span>
+                  <span className="text-sm text-muted-foreground">one-time</span>
+                </div>
+                <p className="text-sm mb-4">{pack.label}</p>
+                <Button className="w-full" variant="outline" disabled={packCheckout.isPending}
+                  data-testid={`pack-buy-${pack.id}`} onClick={() => buyPack(pack.id)}>
+                  Add {pack.label}
+                </Button>
+              </div>
+            ))}
+          </div>
         </div>
       </div>
     </div>
