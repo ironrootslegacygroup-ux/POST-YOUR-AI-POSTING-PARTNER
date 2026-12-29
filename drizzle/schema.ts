@@ -84,7 +84,7 @@ export const users = pgTable("users", {
   subscriptionPeriodEnd: timestamp("subscriptionPeriodEnd"),
   subscriptionCheckedAt: timestamp("subscriptionCheckedAt"),
   editMonth: varchar("editMonth", { length: 7 }),
-  editCount: integer("editCount").default(0).notNull(),
+  editCount: integer("editCount").default(0).notNull(), chatMonth: varchar("chatMonth", { length: 7 }), chatCount: integer("chatCount").default(0).notNull(), chatBonus: integer("chatBonus").default(0).notNull(), editBonus: integer("editBonus").default(0).notNull(),
 });
 
 export type User = typeof users.$inferSelect;
