@@ -1,4 +1,4 @@
-import { requireFeature, consumeEdit } from "../billing";
+import { requireFeature, consumeEdit, consumeChat } from "../billing";
 /**
  * AI Chat Companion Router
  *
@@ -216,7 +216,7 @@ export const chatRouter = router({
       message: z.string().min(1).max(4000),
     }))
     .mutation(async ({ ctx, input }) => {
-      await requireFeature(ctx.user, "chat");
+      await consumeChat(ctx.user);
       const db = await getDb();
 
       // Load recent conversation history for context window
