@@ -1,7 +1,8 @@
 import { TRPCError } from "@trpc/server";
 import { and, eq, or, isNull, lt, ne, sql } from "drizzle-orm";
 import type Stripe from "stripe";
-import { users, type User } from "../drizzle/schema";
+import { packPurchases, users, type User } from "../drizzle/schema";
+import { packFromSession } from "./packs";
 import { getDb } from "./db";
 import { getStripe } from "./stripe";
 import { tierFromPriceId } from "./products";
@@ -134,4 +135,33 @@ export async function consumeEdit(user: User) {
     or(isNull(users.editMonth), ne(users.editMonth, m), lt(users.editCount, a.editLimit)),
   ));
   if (!(res as { rowCount?: number }).rowCount) throw upgradeError("edit", "limit", a.tier); } export async function consumeChat(user: User) { const a = await requireFeature(user, "chat"); const db = await getDb(); if (!db) return; const m = monthKey(); const base = CHAT_LIMITS[a.tier]; const bump = { chatMonth: m, chatCount: sql`CASE WHEN ${users.chatMonth} = ${m} THEN ${users.chatCount} + 1 ELSE 1 END`, chatBonus: sql`CASE WHEN ${users.chatMonth} = ${m} AND ${users.chatCount} >= ${base} THEN ${users.chatBonus} - 1 ELSE ${users.chatBonus} END` }; if (a.chatLimit === null) { await db.update(users).set({ chatMonth: m, chatCount: bump.chatCount }).where(eq(users.id, user.id)); return; } const res = await db.update(users).set(bump).where(and(eq(users.id, user.id), or(isNull(users.chatMonth), ne(users.chatMonth, m), lt(users.chatCount, a.chatLimit)))); if (!(res as { rowCount?: number }).rowCount) { throw new TRPCError({ code: "FORBIDDEN", message: `You've used all ${a.chatLimit} chat messages for this month. Add a chat pack or wait for the 1st.` }); }
+}
+
+/**
+ * Credit a paid pack exactly once. The unique pack_purchases.stripeSessionId
+ * insert and the bonus increment run in one transaction: a webhook retry (or
+ * the confirm-checkout fallback racing the webhook) conflicts on insert and
+ * credits nothing. Returns true only when this call credited.
+ */
+export async function creditPackFromSession(session: {
+  id: string; mode?: string | null; payment_status?: string | null;
+  amount_total?: number | null; metadata?: Record<string, string> | null;
+}): Promise<boolean> {
+  const pack = packFromSession(session);
+  if (!pack) return false;
+  const db = await getDb();
+  if (!db) throw new Error("Database unavailable for pack credit");
+  return db.transaction(async (tx) => {
+    const inserted = await tx.insert(packPurchases).values({
+      stripeSessionId: session.id, userId: pack.userId, packId: pack.packId,
+      kind: pack.kind, qty: pack.qty, amountCents: pack.amountCents,
+    }).onConflictDoNothing({ target: packPurchases.stripeSessionId }).returning({ id: packPurchases.id });
+    if (inserted.length === 0) return false; // already credited
+    const bump = pack.kind === "chat"
+      ? { chatBonus: sql`${users.chatBonus} + ${pack.qty}` }
+      : { editBonus: sql`${users.editBonus} + ${pack.qty}` };
+    const res = await tx.update(users).set(bump).where(eq(users.id, pack.userId));
+    if (!(res as { rowCount?: number }).rowCount) throw new Error(`Pack buyer ${pack.userId} not found`);
+    return true;
+  });
 }
