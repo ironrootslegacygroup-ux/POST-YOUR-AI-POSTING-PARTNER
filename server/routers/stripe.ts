@@ -5,7 +5,8 @@ import { protectedProcedure, router } from "../_core/trpc";
 import { getStripe } from "../stripe";
 import { STRIPE_PRICES } from "../products";
 import { isSuperAdmin } from "../_core/security";
-import { getAccess, syncSubscription } from "../billing";
+import { creditPackFromSession, getAccess, syncSubscription } from "../billing";
+import { PACKS, PACK_IDS, isPackId } from "../packs";
 import { getDb } from "../db";
 import { users } from "../../drizzle/schema";
 import { count, eq } from "drizzle-orm";
@@ -85,7 +86,57 @@ export const stripeRouter = router({
       }
       const subId = typeof session.subscription === "string" ? session.subscription : session.subscription?.id ?? null;
       if (session.status === "complete" && subId) await syncSubscription(ctx.user.id, subId);
-      return getAccess(ctx.user);
+      // Pack fallback if webhook is delayed; crediting is idempotent per session.
+      const packCredited = isPackId(session.metadata?.pack_id) ? await creditPackFromSession(session) : false;
+      return { ...(await getAccess(ctx.user)), packCredited };
+    }),
+
+  /** Fair one-time packs: chat $5/250 $10/600 $20/1400, edits $15/5 $25/10 $45/20. */
+  listPacks: protectedProcedure.query(async ({ ctx }) => {
+    const a = await getAccess(ctx.user);
+    return {
+      packs: PACK_IDS.map((id) => ({ id, ...PACKS[id] })),
+      chatBonus: a.chatBonus, editBonus: a.editBonus, isSuperAdmin: a.isSuperAdmin,
+    };
+  }),
+
+  createPackCheckout: protectedProcedure
+    .input(z.object({ packId: z.enum(PACK_IDS as [string, ...string[]]) }))
+    .mutation(async ({ ctx, input }) => {
+      if (isSuperAdmin(ctx.user)) return { url: null, isSuperAdmin: true };
+      if (!isPackId(input.packId)) throw new TRPCError({ code: "BAD_REQUEST", message: "Unknown pack" });
+      const pack = PACKS[input.packId];
+      const stripe = getStripe();
+      const origin = ctx.req.headers.origin as string ?? ENV.appBaseUrl;
+      const db = await getDb();
+      let stripeCustomerId: string | undefined;
+      if (db) {
+        const rows = await db.select().from(users).where(eq(users.id, ctx.user.id)).limit(1);
+        stripeCustomerId = rows[0]?.stripeCustomerId ?? undefined;
+      }
+      const metadata = {
+        user_id: ctx.user.id.toString(), pack_id: input.packId,
+        pack_kind: pack.kind, qty: String(pack.qty),
+      };
+      const session = await stripe.checkout.sessions.create({
+        mode: "payment",
+        line_items: [{
+          quantity: 1,
+          price_data: {
+            currency: "usd",
+            unit_amount: pack.amountCents,
+            product_data: { name: `Post pack — ${pack.label}`, metadata },
+          },
+        }],
+        success_url: `${origin}/pricing?pack=success&session_id={CHECKOUT_SESSION_ID}`,
+        cancel_url: `${origin}/pricing?pack=cancelled`,
+        client_reference_id: ctx.user.id.toString(),
+        metadata,
+        payment_intent_data: { metadata },
+        ...(stripeCustomerId ? { customer: stripeCustomerId } : ctx.user.email ? { customer_email: ctx.user.email } : {}),
+      });
+      if (!session.url) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Stripe did not return a checkout URL. Please try again." });
+      return { url: session.url as string, isSuperAdmin: false };
     }),
 
   getSubscriptionStatus: protectedProcedure.query(async ({ ctx }) => {

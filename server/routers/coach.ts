@@ -1,4 +1,4 @@
-import { requireFeature, consumeEdit } from "../billing";
+import { consumeChat } from "../billing";
 /**
  * POST Coach — the brainstorm companion.
  *
@@ -44,7 +44,6 @@ export const coachRouter = router({
   suggestAngles: protectedProcedure
     .input(z.object({ niche: z.string().max(200).optional() }).optional())
     .mutation(async ({ ctx }) => {
-      await requireFeature(ctx.user, "coach");
       const intel = await loadIntel(ctx.user.id);
       const hasBrand = !!intel && intel.businesses.length > 0;
       if (!hasBrand) {
@@ -54,6 +53,7 @@ export const coachRouter = router({
         return { needsOnboarding: true, connectedSocials: connected, angles: [] as { title: string; hook: string; format: string; why: string; business: string }[] };
       }
 
+      await consumeChat(ctx.user); // coach counts against the chat cap, on Haiku below
       const businesses = intel!.businesses;
       const ctxLines = businesses.map((b) => {
         const hb = intel!.historicalBest.find((h) => h.business === b.name);
@@ -63,7 +63,7 @@ export const coachRouter = router({
   viral now in this niche: ${(bm?.formats ?? []).join(", ") || "n/a"}`;
       }).join("\n");
 
-      const res = await invokeLLM({
+      const res = await invokeLLM({ model: "claude-haiku-4-5",
         messages: [
           { role: "system", content: "You are POST Coach. Suggest exactly 3 specific, film-able video ideas. Each idea is for ONE of the creator's businesses — NEVER mix businesses (a food-truck idea must stay food-truck; a product idea must stay product). Base every idea on what historically works for that creator type AND what's viral in that niche right now. Never generic. Output ONLY JSON." },
           { role: "user", content: `Creator's businesses and intelligence:\n${ctxLines}\n\nGive 3 ideas. If there are multiple businesses, spread ideas across them and label each with its business.` },
@@ -102,9 +102,9 @@ export const coachRouter = router({
   generateInstructions: protectedProcedure
     .input(z.object({ angleTitle: z.string().max(300), hook: z.string().max(300).optional(), format: z.string().max(200).optional() }))
     .mutation(async ({ ctx, input }) => {
-      await requireFeature(ctx.user, "coach");
+      await consumeChat(ctx.user); // coach counts against the chat cap, on Haiku below
       const { brand } = await loadContext(ctx.user.id);
-      const res = await invokeLLM({
+      const res = await invokeLLM({ model: "claude-haiku-4-5",
         messages: [
           { role: "system", content: "You are POST Coach. Output ONLY JSON with precise, camera-ready filming instructions." },
           { role: "user", content: `Angle: "${input.angleTitle}" (hook: ${input.hook || ""}; format: ${input.format || ""}); niche ${(brand?.niche as string) || "general"}.
