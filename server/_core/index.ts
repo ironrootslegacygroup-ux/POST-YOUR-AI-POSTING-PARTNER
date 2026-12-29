@@ -79,7 +79,7 @@ async function startServer() {
       return res.json({ verified: true });
     }
     try {
-      const { syncSubscription } = await import("../billing");
+      const { syncSubscription, creditPackFromSession } = await import("../billing");
       if (event.type === "checkout.session.completed") {
         const session = event.data.object as import("stripe").default.Checkout.Session;
         const userId = session.metadata?.user_id ? parseInt(session.metadata.user_id) : null;
@@ -87,6 +87,10 @@ async function startServer() {
         if (userId && subscriptionId) {
           await syncSubscription(userId, subscriptionId);
           console.log(`[Stripe Webhook] Synced subscription for user ${userId}`);
+        }
+        if (session.metadata?.pack_id) {
+          const credited = await creditPackFromSession(session);
+          console.log(`[Stripe Webhook] Pack ${session.metadata.pack_id} for user ${userId}: ${credited ? "credited" : "already credited/invalid"}`);
         }
       } else if (event.type.startsWith("customer.subscription.")) {
         // created / updated / deleted / paused / resumed — always re-read the truth from Stripe
