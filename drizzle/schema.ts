@@ -88,6 +88,19 @@ export const users = pgTable("users", {
 });
 
 export type User = typeof users.$inferSelect;
+
+// One row per credited Stripe pack checkout; unique session id makes webhook retries idempotent.
+export const packPurchases = pgTable("pack_purchases", {
+  id: serial("id").primaryKey(),
+  stripeSessionId: varchar("stripeSessionId", { length: 255 }).notNull().unique(),
+  userId: integer("userId").notNull(),
+  packId: varchar("packId", { length: 32 }).notNull(),
+  kind: varchar("kind", { length: 8 }).notNull(),
+  qty: integer("qty").notNull(),
+  amountCents: integer("amountCents").notNull(),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+});
+export type PackPurchase = typeof packPurchases.$inferSelect;
 export type InsertUser = typeof users.$inferInsert;
 
 // ─── Brand Profiles ───────────────────────────────────────────────────────────
