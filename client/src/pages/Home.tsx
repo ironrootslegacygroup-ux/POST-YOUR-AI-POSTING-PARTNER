@@ -375,7 +375,11 @@ export default function Home() {
             </div>
             <span className="text-[10px] text-muted-foreground/60 font-medium tracking-wide pl-0.5">Your AI Posting Partner</span>
           </div>
-          <p className="text-xs text-muted-foreground">© {new Date().getFullYear()} Post. All rights reserved.</p>
+          <div className="flex items-center gap-4">
+  <a href="/terms" className="text-xs text-muted-foreground hover:text-foreground transition-colors">Terms of Service</a>
+  <a href="/privacy" className="text-xs text-muted-foreground hover:text-foreground transition-colors">Privacy Policy</a>
+  <p className="text-xs text-muted-foreground">© {new Date().getFullYear()} Post. All rights reserved.</p>
+</div>
         </div>
       </footer>
     </div>
