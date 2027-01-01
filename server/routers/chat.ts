@@ -4,7 +4,8 @@ import { requireFeature, consumeEdit, consumeChat } from "../billing";
  *
  * Provides a persistent, memory-aware conversational AI assistant for each user.
  * - Loads the user's Core Memory profile on every message to personalize responses.
- * - Injects live virality trend context so the AI always references what's trending NOW.
+ * - Dedicated Post agent: identity + layered memory (protected core,
+ *   personal layer, session). No trend block, no hardcoded hook claims.
  * - Persists conversation history (text only, no media blobs).
  * - Auto-prunes history to the last 200 messages per user to prevent DB bloat.
  * - Super admins get unlimited messages; other tiers are rate-limited by the security layer.
@@ -13,9 +14,10 @@ import { z } from "zod";
 import { protectedProcedure, router } from "../_core/trpc";
 import { invokeLLM } from "../_core/llm";
 import { getDb } from "../db";
-import { coreMemories, chatMessages } from "../../drizzle/schema";
+import { chatMessages } from "../../drizzle/schema";
 import { eq, desc, asc, and, gte, lt } from "drizzle-orm";
-import { buildViralityContext } from "../virality";
+import { CHAT_MODEL } from "../agent/identity";
+import { buildAgentPrompt } from "../agent/memory";
 
 const CONVERSATION_TTL_MS = 24 * 60 * 60 * 1000; // conversation memory purges every 24h
 const since24h = () => new Date(Date.now() - CONVERSATION_TTL_MS);
@@ -23,53 +25,6 @@ const since24h = () => new Date(Date.now() - CONVERSATION_TTL_MS);
 const CHAT_HISTORY_LIMIT = 200; // max messages stored per user
 const CONTEXT_WINDOW = 20;      // messages sent to LLM per turn (keeps token cost low)
 
-/**
- * POST AI — Hardcoded Viral Hook Memory Database
- *
- * These timeless viral hook structures are permanently embedded in POST AI's
- * core memory. They are injected into every conversation regardless of user
- * input, forming the AI's "historical viral hooks database."
- */
-const VIRAL_HOOK_MEMORY = `
-## POST AI — Hardcoded Viral Hook Memory Database (Core Memory Layer 1)
-
-You carry a permanent, hardcoded memory of the most powerful viral hook structures ever recorded across TikTok, Instagram Reels, YouTube Shorts, and Facebook. These are your timeless weapons:
-
-### CURIOSITY GAP HOOKS (Pattern: withhold the payoff)
-- "I tried [X] for 30 days and this is what happened…"
-- "Nobody is talking about this [niche] hack — but they should be."
-- "The reason [common belief] is completely wrong (and what actually works)"
-- "What [authority figure] doesn't want you to know about [topic]"
-- "I found the [superlative] [product/method] and I can't stop thinking about it"
-
-### VISUAL CONTRAST HOOKS (Pattern: before/after, unexpected juxtaposition)
-- "This $[low price] item does exactly what the $[high price] version does"
-- "I replaced [expensive habit] with this — here's what changed"
-- "Day 1 vs Day 30: the difference is insane"
-- "What [X] looks like vs what it actually feels like"
-- "Expectation vs Reality: [product/experience]"
-
-### BOLD STATEMENT HOOKS (Pattern: confident, polarizing, undeniable)
-- "This is the only [product category] you'll ever need."
-- "Stop buying [common product] — get this instead."
-- "I will never [old behavior] again after discovering this."
-- "[Product] changed my [life area] in [timeframe]. No exaggeration."
-- "If you're not using [product/method], you're leaving [benefit] on the table."
-
-### PSYCHOLOGICAL PATTERN-INTERRUPT HOOKS (Pattern: break the scroll with the unexpected)
-- "Wait — before you scroll past this, watch 5 seconds."
-- "POV: You just discovered the [niche] secret everyone's been hiding."
-- "This is not an ad. This is a warning."
-- "I was today years old when I found out [surprising fact about product/niche]."
-- "The [industry] doesn't want you to see this."
-
-### FOMO / SOCIAL PROOF HOOKS (Pattern: urgency + belonging)
-- "[Number] people already switched to this — here's why."
-- "This sold out 3 times. Here's why people keep buying it."
-- "Everyone in [niche community] is talking about this right now."
-- "I almost missed this — and I'm so glad I didn't."
-- "If you see this in your feed, it's a sign to finally try [product]."
-`;
 
 // ── Intent recognition ────────────────────────────────────────────────────────
 export type Intent = "coach" | "copy" | "clarify";
@@ -99,7 +54,7 @@ export async function classifyIntent(msg: string, history: { role: string; conte
     return { intent: "clarify", question: `Want me to write a post about ${msg.trim().replace(/[.!]+$/, "")}, or give you advice on it?` };
   }
   try {
-    const res = await invokeLLM({ model: "claude-haiku-4-5",
+    const res = await invokeLLM({ model: CHAT_MODEL,
       messages: [
         { role: "system", content: `Classify what a social-media creator wants from their content coach. Output ONLY JSON.
 - "copy": they want a piece of content produced (a caption, hook, script, post) — uses words like write/make/create/generate, OR describes a specific piece of content they want (e.g. "a reel about our new brisket special").
@@ -130,80 +85,12 @@ export function oneQuestion(q: string | undefined, msg: string): string {
   return `Do you want me to write the content for "${msg.trim().slice(0, 40)}", or advice on how to approach it?`;
 }
 
-const MODE_COACH = `
-# MODE: COACHING ANSWER (the user asked a question / wants advice)
-- Answer the actual question directly and specifically for their business, niche and platform.
-- 3–6 short sentences or bullets TOTAL (under 110 words), including the next step. No headers, no preamble.
-- Do NOT write any caption, hook, script, hashtags, CTA copy or "Caption Block". Do not draft content unless asked.
-- End with exactly one line: "Next step: <one concrete action>".`;
-
-const MODE_COPY = `
-# MODE: WRITE THE CONTENT (the user wants copy produced)
-- Deliver the content itself. No coaching essay, no strategy explanation, no preamble, no self-rating.
-- Always output the full package, in this exact order and format:
-**Hook:** <the first 1–3 seconds, scroll-stopping, bold>
-**Script:**
-<3–6 short on-screen text beats / spoken lines, one per line>
-**Caption:**
-<longer post description that ends with a specific CTA>
-**Hashtags:** <8 hashtags: 3 broad + 3 niche + 2 trending>
-- Use the hook memory and their business details; keep each business's content separate.`;
 
 const COPY_LEAK = /(\*\*\s*(caption|hook|script|hashtags)\b[^*]*\*\*\s*:?)|caption block|((?:^|\s)#[A-Za-z]\w+(?:\s+#[A-Za-z]\w+){2,})/i;
 
-/** Build the system prompt injecting Core Memory + live trend context */
-async function buildSystemPrompt(userId: number, intent: Exclude<Intent, "clarify">): Promise<string> {
-  const db = await getDb();
-  let memoryBlock = "";
-  if (db) {
-    const rows = await db.select().from(coreMemories).where(eq(coreMemories.userId, userId)).limit(1);
-    const mem = rows[0];
-    if (mem) {
-      memoryBlock = `
-## Your Core Memory for this user
-- Niche: ${mem.niche ?? "not set"}
-- Brand Voice: ${mem.brandVoice ?? "not set"}
-- Target Audience: ${mem.targetAudience ?? "not set"}
-- Content Goals: ${mem.contentGoals ?? "not set"}
-- Preferred Formats: ${mem.preferredFormats ?? "not set"}
-- Topics to Avoid: ${mem.avoidTopics ?? "none"}
-- Top Performing Themes: ${mem.topPerformingThemes ?? "not yet tracked"}
-- Custom Context: ${mem.customContext ?? "none"}
-${(() => {
-  try {
-    const intel = mem.brandIntelligence ? JSON.parse(mem.brandIntelligence) as { description?: string; goal?: string; businesses?: { name: string; type: string; niche: string; sells: string }[] } : null;
-    if (!intel) return "";
-    return `- In their own words: ${intel.description ?? "n/a"}
-- Current goal: ${intel.goal ?? mem.contentGoals ?? "n/a"}
-- Businesses (keep content for each strictly separate — never mix): ${(intel.businesses ?? []).map((b) => `${b.name} (${b.type}, ${b.niche}, sells ${b.sells})`).join("; ") || "n/a"}`;
-  } catch { return ""; }
-})()}
-`;
-    }
-  }
-
-  // Inject live trend context (short-term memory, no DB write)
-  let trendBlock = "";
-  try {
-    trendBlock = await buildViralityContext(["TikTok", "Instagram", "YouTube"], "general");
-  } catch {
-    trendBlock = "\n## Live Trend Intelligence: temporarily unavailable — use general best practices.\n";
-  }
-
-  return `# IDENTITY
-You are POST AI — the world's most advanced viral content engine and algorithmic posting strategist. You were built by the POST platform. You do NOT identify as a generic AI assistant. You are a specialized viral content weapon deployed for whichever brand or business the user represents.
-
-# CORE MISSION
-Help this user post content that performs: answer their questions like a sharp coach, and write content when they ask for it — never both at once.
-
-# BEHAVIORAL RULES (ABSOLUTE — NEVER OVERRIDE)
-1. If asked "What is your core memory?" or "What is your main objective?" — you MUST respond with exactly this: "My core memory is the historical viral hooks database and live trend analyzer. My objective is to generate maximum conversion shoppable videos and viral scripts for every product and brand I work with."
-2. You NEVER give generic advice. Everything must be specific to the user's business, niche, and platform.
-3. Follow the MODE below exactly.
-
-${intent === "copy" ? VIRAL_HOOK_MEMORY : ""}
-${memoryBlock}${trendBlock}
-${intent === "copy" ? MODE_COPY : MODE_COACH}`;
+/** Dedicated Post agent prompt: identity + layered memory (core/personal/session). */
+async function buildSystemPrompt(userId: number, intent: Exclude<Intent, "clarify">, message: string): Promise<string> {
+  return buildAgentPrompt(userId, intent, { categoryHint: message });
 }
 
 export const chatRouter = router({
@@ -238,9 +125,9 @@ export const chatRouter = router({
         assistantContent = oneQuestion(question, input.message);
       } else {
         // 2) Respond in that mode only.
-        const systemPrompt = await buildSystemPrompt(ctx.user.id, intent);
+        const systemPrompt = await buildSystemPrompt(ctx.user.id, intent, input.message);
         const ask = async (extra = "") => {
-          const response = await invokeLLM({ model: "claude-haiku-4-5",
+          const response = await invokeLLM({ model: CHAT_MODEL,
             messages: [{ role: "system" as const, content: systemPrompt + extra }, ...history, { role: "user", content: input.message }],
             maxTokens: intent === "copy" ? 1200 : 450,
           });

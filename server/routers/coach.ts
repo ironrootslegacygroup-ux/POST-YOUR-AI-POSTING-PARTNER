@@ -4,18 +4,19 @@ import { consumeChat } from "../billing";
  *
  * Three memory layers power every suggestion:
  *  1. Brand memory  (coreMemories) — permanent, per user.
- *  2. Virality core (viralityCoreRules) — permanent, shared, "what always works".
+ *  2. Protected core (7 craft rules + approved source=core) via agent memory.
  *  3. Conversation memory (chatMessages) — today's brainstorm, purged after 24h.
  */
 import { z } from "zod";
 import { protectedProcedure, router } from "../_core/trpc";
 import { invokeLLM } from "../_core/llm";
-import { getLiveTrends } from "../virality";
 import { getDb } from "../db";
 import { coreMemories, viralityCoreRules, socialConnections } from "../../drizzle/schema";
 import { eq } from "drizzle-orm";
 import { loadIntel } from "../brandIntel";
 import { loadCoreRules } from "../coreEnforce";
+import { CHAT_MODEL } from "../agent/identity";
+import { buildAgentPrompt } from "../agent/memory";
 
 async function loadContext(userId: number) {
   const db = await getDb();
@@ -57,15 +58,14 @@ export const coachRouter = router({
       const businesses = intel!.businesses;
       const ctxLines = businesses.map((b) => {
         const hb = intel!.historicalBest.find((h) => h.business === b.name);
-        const bm = intel!.viralBenchmark.find((v) => v.niche === b.niche);
         return `BUSINESS "${b.name}" (${b.type}, niche: ${b.niche}, voice: ${b.voice}, audience: ${b.audience}, sells: ${b.sells})
-  historically works: ${(hb?.themes ?? []).join(", ") || "n/a"}; best hooks: ${(hb?.bestHooks ?? []).join(" | ") || "n/a"}
-  viral now in this niche: ${(bm?.formats ?? []).join(", ") || "n/a"}`;
+  historically works: ${(hb?.themes ?? []).join(", ") || "n/a"}; best hooks: ${(hb?.bestHooks ?? []).join(" | ") || "n/a"}`;
       }).join("\n");
 
-      const res = await invokeLLM({ model: "claude-haiku-4-5",
+      const agentPrompt = await buildAgentPrompt(ctx.user.id, "coach");
+      const res = await invokeLLM({ model: CHAT_MODEL,
         messages: [
-          { role: "system", content: "You are POST Coach. Suggest exactly 3 specific, film-able video ideas. Each idea is for ONE of the creator's businesses — NEVER mix businesses (a food-truck idea must stay food-truck; a product idea must stay product). Base every idea on what historically works for that creator type AND what's viral in that niche right now. Never generic. Output ONLY JSON." },
+          { role: "system", content: agentPrompt + "\n\nTASK: Suggest exactly 3 specific, film-able video ideas. Each idea is for ONE of the creator's businesses — NEVER mix businesses (a food-truck idea must stay food-truck; a product idea must stay product). Base every idea on this creator's measured history and personal layer above. Never invent trends or results. Never generic. Output ONLY JSON." },
           { role: "user", content: `Creator's businesses and intelligence:\n${ctxLines}\n\nGive 3 ideas. If there are multiple businesses, spread ideas across them and label each with its business.` },
         ],
         maxTokens: 1000,
@@ -104,9 +104,10 @@ export const coachRouter = router({
     .mutation(async ({ ctx, input }) => {
       await consumeChat(ctx.user); // coach counts against the chat cap, on Haiku below
       const { brand } = await loadContext(ctx.user.id);
-      const res = await invokeLLM({ model: "claude-haiku-4-5",
+      const agentPrompt = await buildAgentPrompt(ctx.user.id, "coach", { categoryHint: input.angleTitle });
+      const res = await invokeLLM({ model: CHAT_MODEL,
         messages: [
-          { role: "system", content: "You are POST Coach. Output ONLY JSON with precise, camera-ready filming instructions." },
+          { role: "system", content: agentPrompt + "\n\nTASK: Output ONLY JSON with precise, camera-ready filming instructions." },
           { role: "user", content: `Angle: "${input.angleTitle}" (hook: ${input.hook || ""}; format: ${input.format || ""}); niche ${(brand?.niche as string) || "general"}.
 Give exactly 3 filming instructions. For each: shotType, cameraAngle, durationSeconds, whatToCapture. Also give one ready caption and one scroll-stopping hookLine.` },
         ],
