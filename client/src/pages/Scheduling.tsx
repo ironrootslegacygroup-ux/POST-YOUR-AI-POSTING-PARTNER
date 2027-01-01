@@ -25,7 +25,7 @@ export default function Scheduling() {
       <div className="p-6 max-w-4xl mx-auto">
         <div className="mb-8">
           <h1 className="font-heading text-2xl font-bold">Scheduled Posts</h1>
-          <p className="text-muted-foreground text-sm mt-1">Manage your queued and upcoming posts</p>
+          <p className="text-muted-foreground text-sm mt-1">Max 2 posts a day per platform. Overflow is scheduled for your best upcoming day and time from your past engagement, working around this queue.</p>
         </div>
 
         <Card className="bg-card border-border">
@@ -42,7 +42,7 @@ export default function Scheduling() {
               <div className="text-center py-12">
                 <Calendar className="w-10 h-10 text-muted-foreground/20 mx-auto mb-3" />
                 <p className="text-sm text-muted-foreground">No scheduled posts</p>
-                <p className="text-xs text-muted-foreground mt-1">Approve a draft and schedule it for future posting</p>
+                <p className="text-xs text-muted-foreground mt-1">Approve a draft — if you hit 2 posts today on a platform, POST queues it here at your best slot</p>
               </div>
             ) : (
               <div className="space-y-3">
