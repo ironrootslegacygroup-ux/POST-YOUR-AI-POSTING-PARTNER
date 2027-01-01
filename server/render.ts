@@ -19,7 +19,11 @@ import { detectBeats } from "./music";
 import { VIDEO_FONTS, type VideoStyle, type TextLayerStyle } from "@shared/videoStyle";
 
 const execFileAsync = execFfmpegSafe(promisify(execFile) as never);
-const FONT = "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf";
+const FONT = [
+  "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+  "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+  "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+].find((f) => fs.existsSync(f)) ?? "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
 const ACCENT = "0xFF2D55";
 const BIG = { maxBuffer: 1024 * 1024 * 64 };
 const FONT_DIRS = [path.resolve(import.meta.dirname, "../client/public/fonts"), path.resolve(import.meta.dirname, "public/fonts"), path.resolve(process.cwd(), "client/public/fonts")];

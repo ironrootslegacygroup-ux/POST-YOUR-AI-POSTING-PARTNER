@@ -14,7 +14,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { sdk } from "./_core/sdk";
-import { getUploadRoot } from "./storage";
+import { getUploadRoot, storageUploadFile, durableConfigured } from "./storage";
 import { createVideoDraft, getVideoDraft, updateVideoDraft } from "./db";
 import { startDraftProcessing } from "./routers/editor";
 
@@ -24,7 +24,7 @@ const MAX_VIDEO_SEC = 20 * 60 + 30;
 const PARTIAL = path.join(getUploadRoot(), "partial");
 fs.mkdirSync(PARTIAL, { recursive: true });
 
-type Session = { id: string; userId: number; draftId: number; name: string; size: number; ext: string; totalChunks: number; received: number[]; key?: string };
+type Session = { id: string; userId: number; draftId: number; name: string; size: number; ext: string; totalChunks: number; received: number[]; key?: string; pendingKey?: string };
 const locks = new Map<string, Promise<unknown>>();
 function withLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
   const prev = locks.get(id) ?? Promise.resolve();
@@ -166,18 +166,25 @@ export function registerChunkUpload(app: Express): void {
       const out = await withLock(id, async () => {
         const s = read(id);
         if (!s || s.userId !== user.id) return { status: 404 as const };
-        if (s.key || s.received.includes(index)) return { status: 200 as const, s };
+        if (s.key) return { status: 200 as const, s };
         if (!Number.isInteger(index) || index < 0 || index >= s.totalChunks) return { status: 400 as const };
         const expected = index === s.totalChunks - 1 ? s.size - index * CHUNK_SIZE : CHUNK_SIZE;
-        if (!Buffer.isBuffer(body) || body.length !== expected) return { status: 400 as const };
-        const fd = await fs.promises.open(partPath(id), "r+");
-        try { await fd.write(body, 0, body.length, index * CHUNK_SIZE); } finally { await fd.close(); }
-        s.received.push(index);
+        if (!s.received.includes(index)) {
+          if (!Buffer.isBuffer(body) || body.length !== expected) return { status: 400 as const };
+          const fd = await fs.promises.open(partPath(id), "r+");
+          try { await fd.write(body, 0, body.length, index * CHUNK_SIZE); } finally { await fd.close(); }
+          s.received.push(index);
+        }
         if (s.received.length === s.totalChunks) {
-          const key = `videos/${s.userId}/${Date.now()}_${id.slice(0, 8)}.${s.ext}`;
+          const key = s.pendingKey ?? `videos/${s.userId}/${Date.now()}_${id.slice(0, 8)}.${s.ext}`;
+          s.pendingKey = key; write(s);
           const dest = path.join(getUploadRoot(), key);
           fs.mkdirSync(path.dirname(dest), { recursive: true });
-          await fs.promises.rename(partPath(id), dest);
+          if (!fs.existsSync(dest)) await fs.promises.rename(partPath(id), dest);
+          // Durable before editing starts: Render disk is ephemeral, a restart
+          // between upload and edit must not lose the footage. On failure the
+          // session stays unkeyed so a chunk retry re-attempts finalize.
+          if (durableConfigured()) await storageUploadFile(key, dest);
           s.key = key;
         }
         write(s);

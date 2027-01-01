@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { getUploadRoot } from "./storage";
+import { getUploadRoot, storageDelete } from "./storage";
 import { getDb } from "./db";
 import { and, eq, inArray, lt, sql } from "drizzle-orm";
 import { videoDrafts, notifications, scheduledPosts, captureSessions, viralityProposals, securityAuditLogs } from "../drizzle/schema";
@@ -29,7 +29,7 @@ async function purgeDoneDrafts(root: string, del: (p: string) => void): Promise<
   for (const r of purge) {
     const m = metaOf(r.generationMetadata);
     for (const k of [m.videoKey, ...((m.mediaKeys as string[]) ?? [])].filter((x): x is string => typeof x === "string")) {
-      if (!still.includes(path.basename(k))) del(path.join(root, k)); // a paired version may still need the sources
+      if (!still.includes(path.basename(k))) { del(path.join(root, k)); await storageDelete(k).catch(() => {}); } // a paired version may still need the sources
     }
   }
   return purge.length;

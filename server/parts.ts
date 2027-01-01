@@ -4,7 +4,7 @@ import { promisify } from "node:util";
 import fs from "node:fs";
 import path from "node:path";
 import { ffprobeDuration } from "./editor";
-import { getUploadRoot } from "./storage";
+import { getUploadRoot, ensureLocalFile, storageUploadFile, storageDelete } from "./storage";
 
 const run = execFfmpegSafe(promisify(execFile) as never);
 const WORDS: Record<string, number> = { two: 2, three: 3, four: 4, five: 5, six: 6 };
@@ -20,7 +20,7 @@ export function parseParts(context?: string): number {
 
 /** Cut one video into k sequential pieces (stream copy, no re-encode). */
 async function cut(key: string, k: number): Promise<string[]> {
-  const src = path.join(getUploadRoot(), key);
+  const src = (await ensureLocalFile(key)) ?? path.join(getUploadRoot(), key);
   const dur = await ffprobeDuration(src);
   if (!(dur > k * 4)) return [key];
   const step = dur / k;
@@ -28,9 +28,10 @@ async function cut(key: string, k: number): Promise<string[]> {
   for (let i = 0; i < k; i++) {
     const pk = key.replace(/(\.[a-z0-9]+)$/i, `_p${i + 1}$1`);
     await run("ffmpeg", ["-y", "-ss", String(i * step), "-i", src, "-t", String(step), "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-avoid_negative_ts", "make_zero", path.join(getUploadRoot(), pk)], { maxBuffer: 1024 * 1024 * 16 });
+    await storageUploadFile(pk, path.join(getUploadRoot(), pk));
     out.push(pk);
   }
-  await fs.promises.unlink(src).catch(() => {});
+  await storageDelete(key).catch(() => {});
   return out;
 }
 

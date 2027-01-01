@@ -8,7 +8,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { sdk } from "./_core/sdk";
 import { getVideoDraft } from "./db";
-import { getUploadRoot } from "./storage";
+import { getUploadRoot, ensureLocalFile } from "./storage";
 
 const execFileAsync = execFfmpegSafe(promisify(execFile) as never);
 const IMAGE_EXT = /\.(png|jpe?g|webp|gif|heic|heif)$/i;
@@ -22,8 +22,8 @@ export function registerFrameRoutes(app: Express) {
     const meta = (typeof draft.generationMetadata === "string" ? JSON.parse(draft.generationMetadata) : draft.generationMetadata ?? {}) as { mediaKeys?: string[] };
     const key = meta.mediaKeys?.[Number(req.params.src)];
     const root = getUploadRoot();
-    const src = key ? path.resolve(root, key) : "";
-    if (!key || !src.startsWith(root) || !fs.existsSync(src)) return res.status(404).end();
+    const src = key ? await ensureLocalFile(key) : null;
+    if (!key || !src) return res.status(404).end();
     const t = Math.max(0, Math.min(7200, Number(req.query.t) || 0));
     const w = Number(req.query.w) === 540 ? 540 : 180;
     const dir = path.join(root, "frames");

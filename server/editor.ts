@@ -12,7 +12,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { promisify } from "node:util";
-import { getUploadRoot, publicUrlForKey } from "./storage";
+import { getUploadRoot, publicUrlForKey, ensureLocalFile, storageUploadFile } from "./storage";
 import { ENV } from "./_core/env";
 import { invokeLLM } from "./_core/llm";
 import { loadPersonalLayer, type PersonalLayer } from "./personalLayer";
@@ -148,7 +148,11 @@ const ROOT = getUploadRoot();
 const WORK = path.join(ROOT, "edited");
 fs.mkdirSync(WORK, { recursive: true });
 
-const FONT = "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf";
+const FONT = [
+  "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+  "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+  "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+].find((f) => fs.existsSync(f)) ?? "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
 const TARGET_MIN = 15;
 const TARGET_MAX = 30;
 
@@ -560,7 +564,8 @@ export async function generateViralClip(params: {
   versions?: PlatformVersion[]; // default: TikTok + Reels/Facebook, rendered in parallel
   userId?: number; personal?: PersonalLayer | null;              // for per-business/platform CTA placement learning
 }): Promise<EditResult[]> {
-  const paths = params.mediaKeys.map(keyToPath).filter((p) => fs.existsSync(p));
+  const resolved = await Promise.all(params.mediaKeys.map((k) => ensureLocalFile(k)));
+  const paths = resolved.filter((p): p is string => !!p);
   if (paths.length === 0) throw new Error("No valid media files found for editing");
   const id = crypto.randomUUID().slice(0, 10);
   const work: string[] = [];
@@ -715,6 +720,9 @@ export async function generateViralClip(params: {
       checks: core.compliance.checks.map((c) => postChecks.find((h) => h.id === c.id) ?? c),
     };
     compliance.allPassed = compliance.checks.every((c) => c.pass);
+    // Rendered clip goes durable immediately: Review Queue playback/download
+    // must survive Render restarts/deploys.
+    await storageUploadFile(outKey, outPath, "video/mp4");
     const onScreen = plan.lines.join(" ");
     // Final score = the same grader Edit uses, on the real render (no inflated numbers).
     const graded = await gradeFor({
@@ -769,7 +777,7 @@ export async function renderManualEdit(o: {
   mediaKeys: string[]; shots: ManualShot[]; style: VideoStyle; version: PlatformVersion;
   hook: string; lines: string[]; prev: Record<string, unknown>; playbook: Playbook;
 }): Promise<{ key: string; url: string; durationSec: number; editChoices: Record<string, unknown> }> {
-  const paths = o.mediaKeys.map(keyToPath);
+  const paths = await Promise.all(o.mediaKeys.map(async (k) => (await ensureLocalFile(k)) ?? keyToPath(k)));
   const id = crypto.randomUUID().slice(0, 10);
   const work: string[] = [];
   const pad = 0.8; // xfade overlap + safety
@@ -800,6 +808,7 @@ export async function renderManualEdit(o: {
       clipSources: o.shots.map((sh) => ({ src: sh.src, offset: sh.start })),
       style: o.style,
     });
+    await storageUploadFile(outKey, path.join(ROOT, outKey), "video/mp4");
     return {
       key: outKey, url: publicUrlForKey(outKey), durationSec: r.durationSec,
       editChoices: { ...o.prev, ...r.editChoices, musicFile: musicPath, hasSpeech: prev.hasSpeech ?? true, playbookUsed: prev.playbookUsed ?? o.playbook },
@@ -812,7 +821,7 @@ export async function renderManualEdit(o: {
 /** Source uploads (by index) with duration, for the manual editor timeline. */
 export async function sourceInfo(mediaKeys: string[]): Promise<{ src: number; key: string; url: string; duration: number; isImage: boolean; available: boolean }[]> {
   return Promise.all(mediaKeys.map(async (key, src) => {
-    const p = keyToPath(key);
+    const p = (await ensureLocalFile(key)) ?? keyToPath(key);
     const available = fs.existsSync(p);
     const isImage = IMAGE_EXT.test(p);
     return { src, key, url: publicUrlForKey(key), isImage, available, duration: available && !isImage ? await ffprobeDuration(p) : 3 };
