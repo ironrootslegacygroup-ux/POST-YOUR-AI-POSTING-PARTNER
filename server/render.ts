@@ -38,6 +38,22 @@ const ffColor = (hex: string) => (/^#[0-9a-f]{6}$/i.test(hex) ? `0x${hex.slice(1
 const xAt = (fx: number) => `'max(16,min(w-text_w-16,w*${fx.toFixed(3)}-text_w/2))'`;
 
 export type SourceClip = { path: string; duration: number; energy: number[]; isImage: boolean };
+
+/**
+ * Cover-fit any source into 720x1280 with a zoom, without ever cropping a frame
+ * smaller than the target. The old chains scaled width to ~720 (h=-2) then cropped
+ * 720:1280, which ffmpeg rejects ("Invalid too big or non positive size") whenever
+ * the source is wider than 9:16, because the scaled height lands under 1280.
+ * Here the source is first center-cropped to exactly 9:16 (crop dims can never
+ * exceed the input), then scaled so BOTH dims are >= 720x1280 (zoom >= 1, even
+ * dims via trunc/2*2), then center-cropped to 720:1280. Cropping before scaling
+ * also avoids blowing a wide frame up to a huge intermediate (free-tier memory).
+ * zoomExpr is an ffmpeg expression in t, e.g. "(1+0.04*t)" or "1.1".
+ */
+export function coverZoomFilter(zoomExpr: string): string {
+  return `crop=w='min(iw,ih*9/16)':h='min(ih,iw*16/9)',` +
+    `scale=w='trunc(720*${zoomExpr}/2)*2':h='trunc(1280*${zoomExpr}/2)*2':eval=frame,crop=720:1280`;
+}
 export type Shot = { clip: number; start: number; dur: number; energy: number };
 export type RenderResult = { durationSec: number; shots: Shot[]; editChoices: Record<string, unknown> };
 
@@ -190,8 +206,8 @@ export async function renderProEdit(o: {
     const need = shotDurs[i];
     const start = Math.max(0, Math.min(s.start, Math.max(0, c.duration - need)));
     const zoom = c.isImage
-      ? "scale=w='trunc(720*(1+0.06*t/3)/2)*2':h=-2:eval=frame,crop=720:1280"
-      : pb.punchInZoom && (i + v) % 2 === 1 ? "scale=792:-2,crop=720:1280" : "null";
+      ? coverZoomFilter("(1+0.06*t/3)")
+      : pb.punchInZoom && (i + v) % 2 === 1 ? coverZoomFilter("1.1") : "null";
     const f = path.join(o.workDir, `shot_${o.id}_${i}.mp4`);
     await execFileAsync("ffmpeg", ["-y", "-ss", String(start), "-t", String(need), ...(c.isImage ? ["-stream_loop", "-1"] : []), "-i", c.path,
       "-vf", `${zoom},scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p,setsar=1`,
@@ -218,7 +234,7 @@ export async function renderProEdit(o: {
   const hookOnSec = Number((hookStart + (hookLines.length - 1) * hookStagger + (pb.textAnimation === "fade" ? 0.35 : 0.14)).toFixed(2));
   const look = version === "tiktok" ? "eq=contrast=1.08:saturation=1.18" : "eq=contrast=1.03:saturation=1.06";
   await execFileAsync("ffmpeg", ["-y", "-loop", "1", "-t", String(introDur + 0.2), "-i", openerFile, "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", String(introDur),
-    "-filter_complex", `[0:v]scale=w='trunc(720*(1+0.04*t)/2)*2':h=-2:eval=frame,crop=720:1280,${look},${introText},fps=30,format=yuv420p,setsar=1[v]`,
+    "-filter_complex", `[0:v]${coverZoomFilter("(1+0.04*t)")},${look},${introText},fps=30,format=yuv420p,setsar=1[v]`,
     "-map", "[v]", "-map", "1:a", "-t", String(introDur), "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22", "-c:a", "aac", "-ar", "44100", introFile], BIG);
 
   // 3) Stitch: xfade transitions + audio crossfades, synced text, music + ducking.
