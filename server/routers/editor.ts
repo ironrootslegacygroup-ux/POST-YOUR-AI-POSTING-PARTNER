@@ -492,10 +492,10 @@ export const editorRouter = router({
       if (!draft) throw new TRPCError({ code: "NOT_FOUND", message: "Draft not found" });
       if (draft.status !== "failed") throw new TRPCError({ code: "BAD_REQUEST", message: "This video isn't in a failed state." });
       const meta = parseMeta(draft);
-      const { getUploadRoot } = await import("../storage");
-      const fs = await import("node:fs");
-      const path = await import("node:path");
-      const mediaKeys = ((meta.mediaKeys as string[]) ?? []).filter((k) => fs.existsSync(path.join(getUploadRoot(), k)));
+      const { ensureLocalFile } = await import("../storage");
+      const keys = (meta.mediaKeys as string[]) ?? [];
+      const restored = await Promise.all(keys.map((k) => ensureLocalFile(k)));
+      const mediaKeys = keys.filter((_, i) => !!restored[i]);
       if (mediaKeys.length === 0) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "The original video is no longer on our servers. Please upload it again." });
       const sib = draft.pairDraftId ? await getVideoDraft(draft.pairDraftId, ctx.user.id) : undefined;
       const both = sib?.status === "failed";
