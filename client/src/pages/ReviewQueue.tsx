@@ -71,6 +71,7 @@ export default function ReviewQueue() {
                   {draft.caption ?? draft.hookLine ?? "No caption yet"}
                 </p>
                 {draft.status === "generating" && <UploadProgressLine draftId={draft.id} />}
+                {draft.status === "generating" && (() => { const m = draftMeta(draft) as { stage?: string }; const label = ({ restoring: "Loading footage…", normalizing: "Preparing clips…", analyzing: "Finding strongest moments…", writing: "Writing hook + caption…", planning: "Planning the cut…", "rendering-tiktok": "Rendering TikTok version…", "rendering-reels": "Rendering Reels version…", uploading: "Saving finished video…", scoring: "Scoring…" } as Record<string, string>)[m.stage ?? ""]; return label ? <p className="text-xs text-muted-foreground mt-1">{label}</p> : null; })()}
                 <div className="flex flex-wrap items-center gap-2 mt-2">
                   <VersionBadge version={draft.platformVersion} testId={`draft-${draft.id}-version`} />
                   <Badge className={`text-[10px] px-1.5 py-0 ${config.color} bg-transparent border-current/30`}>

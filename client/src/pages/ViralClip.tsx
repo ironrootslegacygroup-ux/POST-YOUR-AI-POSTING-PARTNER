@@ -63,6 +63,7 @@ export default function ViralClip() {
       misses = s ? 0 : misses + 1;
       if (misses >= 6) throw Object.assign(new Error("We lost the connection to POST. Your video is still being edited — tap Retry to check again."), { connection: true, draftId });
       if (s?.status === "failed") throw Object.assign(new Error(s.error || "Something went wrong while editing your video."), { processing: true, draftId });
+      if (s?.stageLabel) setProgress(s.stageLabel);
       if (s?.ready && s.clip) return s.clip as Clip;
       await new Promise((r) => setTimeout(r, 5000));
     }
