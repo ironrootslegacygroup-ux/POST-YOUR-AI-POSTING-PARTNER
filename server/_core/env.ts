@@ -38,6 +38,11 @@ export const ENV = {
   shopifyApiSecret: process.env.SHOPIFY_API_SECRET ?? "",
   // Public base URL used to build OAuth redirect URIs and public file URLs.
   appBaseUrl: process.env.APP_BASE_URL ?? "http://localhost:8080",
+  // Durable media (Supabase Storage). Service role key is pasted by Joseph in
+  // Render only; without it media is local-only and lost on restart.
+  supabaseUrl: process.env.SUPABASE_URL ?? "https://gkyomnkgzokkeqkwykel.supabase.co",
+  supabaseServiceRoleKey: process.env.SUPABASE_SERVICE_ROLE_KEY ?? process.env.SUPABASE_SECRET_KEY ?? "",
+  supabaseMediaBucket: process.env.SUPABASE_MEDIA_BUCKET ?? "post-media",
   shopifyAppUrl: (process.env.SHOPIFY_APP_URL ?? "").trim().replace(/\/+$/, ""),
   // ── External AI Video Generation API (Fal.ai) ───────────────────────────
   videoApiKey: process.env.VIDEO_API_KEY ?? "",
