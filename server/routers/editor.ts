@@ -14,6 +14,8 @@ import { formatHashtags } from "@shared/hashtags";
 import { VERSION_PLATFORMS, type PlatformVersion } from "../ctaPlacement";
 import { gradeFor, enhanceCopy, weakReasons } from "../viralityGrade";
 import { loadPersonalLayer } from "../personalLayer";
+import { EDIT_BUDGET_MS, EDIT_TIMEOUT_ERROR, beginRunMeta, failedTimeoutMeta, freshRunMeta, resumeVerdict, stageLabel, stageMeta, startKeepAlive } from "../editGuard";
+import { ENV } from "../_core/env";
 import { summarizePersonal } from "../editor";
 
 /**
@@ -34,9 +36,9 @@ function parseMeta(draft: { generationMetadata?: unknown }): Meta {
 
 // Processing time limits by source type. Exceeding => Processing Failed (no retry).
 const PROCESSING_LIMITS_MS: Record<string, number> = {
-  upload: 2 * 60 * 60 * 1000,    // uploads (up to 20-minute videos): 2 hours
-  livestream: 2 * 60 * 60 * 1000, // live stream recordings: 2 hours
-  security: Number.POSITIVE_INFINITY, // 24/7 feeds: no limit (clips high-energy moments only)
+  upload: EDIT_BUDGET_MS,     // 20-min wall-clock budget per run (free-tier hang guard)
+  livestream: EDIT_BUDGET_MS,
+  security: EDIT_BUDGET_MS,
 };
 
 async function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
@@ -66,7 +68,7 @@ export async function pairUp(draftId: number, userId: number): Promise<number> {
 export async function startLiveEdit(userId: number, mediaKeys: string[], title: string, liveSessionId: number): Promise<number> {
   const draftId = await createVideoDraft({
     userId, title, status: "generating", targetPlatforms: ["tiktok", "instagram"],
-    generationMetadata: { type: "viral_clip", mediaKeys, processing: true, error: null, liveSessionId },
+    generationMetadata: freshRunMeta({ type: "viral_clip", mediaKeys, liveSessionId }),
   });
   await pairUp(draftId, userId);
   void processDraft(draftId, userId, { mediaKeys, both: true }, PROCESSING_LIMITS_MS.livestream);
@@ -75,7 +77,9 @@ export async function startLiveEdit(userId: number, mediaKeys: string[], title: 
 
 /**
  * Runs the (potentially minutes-long) ffmpeg pipeline off the request path.
- * `both`: render the TikTok AND Reels/Facebook versions in parallel into the pair.
+ * `both`: TikTok renders first and is persisted pending_review the moment it
+ * finishes; Reels follows. A finished version is never held hostage by the
+ * second render, an OOM, or the budget abort.
  */
 async function processDraft(draftId: number, userId: number, params: EditParams & { both?: boolean }, limitMs: number): Promise<void> {
   const { both, ...edit } = params;
@@ -85,53 +89,87 @@ async function processDraft(draftId: number, userId: number, params: EditParams 
   if (edit.context === undefined && lead) edit.context = (parseMeta(lead).context as string) || undefined;
   const { aiMeter } = await import("../_core/llm");
   const m0 = { ...aiMeter };
-  try {
-    const brand = await loadBrand(userId); // brand memory loaded BEFORE any generation
-    const playbookFor = playbookPicker(await loadIntel(userId)); // current editing playbook, applied automatically
-    const personal = await loadPersonalLayer(userId, `${edit.context ?? ""} ${lead?.title ?? ""}`).catch(() => null); const results = await withTimeout(generateViralClip({ ...edit, brand, playbookFor, userId, personal, versions: targets.map((t) => t.version) }), limitMs);
-    for (let i = 0; i < targets.length; i++) {
-      const result = results[i];
-      const draft = await getVideoDraft(targets[i].id, userId);
-      if (!draft) continue; // deleted while rendering
-      const meta = parseMeta(draft);
-      await updateVideoDraft(targets[i].id, userId, {
-        status: "pending_review",
-        script: result.lines.join("\n"),      // on-screen text beats
-        caption: result.caption,              // longer post description
-        hashtags: formatHashtags(result.hashtags),
-        hookLine: result.hookText,
-        thumbnailUrl: result.url,
-        ...(draft.platformVersion ? { targetPlatforms: VERSION_PLATFORMS[result.version] } : {}),
-        generationMetadata: {
-          ...meta,
-          type: "viral_clip",
-          mediaKeys: edit.mediaKeys,
-          videoUrl: result.url,
-          videoKey: result.key,
-          version: result.version,
-          durationSec: result.durationSec,
-          trimStart: result.trimStart,
-          trimEnd: result.trimEnd,
-          captionText: result.captionText,
-          lines: result.lines,
-          transcript: result.transcript,
-          visual: result.visual || meta.visual,
-          editChoices: result.editChoices,
-          hookText: result.hookText,
-          caption: result.caption,
-          hashtags: result.hashtags,
-          score: result.score,
-          breakdown: result.breakdown,
-          activeRatio: result.activeRatio, personalLayer: (result as any).personalLayer ?? summarizePersonal(personal),
-          sceneDensity: result.sceneDensity,
-          processing: false,
-          pairPending: false,
-          error: null,
-        },
-      });
-      // The redo replaced this version's render: drop the old file (sources are untouched).
-      if (meta.videoKey && meta.videoKey !== result.key) await storageDelete(meta.videoKey as string).catch(() => {});
+  const completed = new Set<number>();
+  const stopKeepAlive = startKeepAlive(ENV.appBaseUrl);
+  // Persist attempts+startedAt before any heavy work, so an OOM/restart
+  // resume can see how many runs this edit already burned.
+  for (const tg of targets) {
+    const d = await getVideoDraft(tg.id, userId).catch(() => null);
+    if (d && d.status === "generating") {
+      await updateVideoDraft(tg.id, userId, { generationMetadata: beginRunMeta(parseMeta(d)) }).catch(() => {});
     }
+  }
+  const heartbeat = async (stage: string) => {
+    for (const tg of targets) {
+      if (completed.has(tg.id)) continue;
+      const d = await getVideoDraft(tg.id, userId).catch(() => null);
+      if (d && d.status === "generating") {
+        await updateVideoDraft(tg.id, userId, { generationMetadata: stageMeta(parseMeta(d), stage) }).catch(() => {});
+      }
+    }
+  };
+  let personal: Awaited<ReturnType<typeof loadPersonalLayer>> | null = null;
+  const persistResult = async (result: Awaited<ReturnType<typeof generateViralClip>>[number]) => {
+    const tg = targets.find((x) => x.version === result.version) ?? targets[completed.size];
+    if (!tg) return;
+    const draft = await getVideoDraft(tg.id, userId);
+    if (!draft) return; // deleted while rendering
+    const meta = parseMeta(draft);
+    await updateVideoDraft(tg.id, userId, {
+      status: "pending_review",
+      script: result.lines.join("\n"),
+      caption: result.caption,
+      hashtags: formatHashtags(result.hashtags),
+      hookLine: result.hookText,
+      thumbnailUrl: result.url,
+      ...(draft.platformVersion ? { targetPlatforms: VERSION_PLATFORMS[result.version] } : {}),
+      generationMetadata: {
+        ...meta,
+        type: "viral_clip",
+        mediaKeys: edit.mediaKeys,
+        videoUrl: result.url,
+        videoKey: result.key,
+        version: result.version,
+        durationSec: result.durationSec,
+        trimStart: result.trimStart,
+        trimEnd: result.trimEnd,
+        captionText: result.captionText,
+        lines: result.lines,
+        transcript: result.transcript,
+        visual: result.visual || meta.visual,
+        editChoices: result.editChoices,
+        hookText: result.hookText,
+        caption: result.caption,
+        hashtags: result.hashtags,
+        score: result.score,
+        breakdown: result.breakdown,
+        activeRatio: result.activeRatio, personalLayer: (result as any).personalLayer ?? summarizePersonal(personal),
+        sceneDensity: result.sceneDensity,
+        processing: false,
+        pairPending: false,
+        stage: "ready",
+        stageAt: Date.now(),
+        error: null,
+      },
+    });
+    completed.add(tg.id);
+    if (meta.videoKey && meta.videoKey !== result.key) await storageDelete(meta.videoKey as string).catch(() => {});
+  };
+  try {
+    // Brand/intel/personal loads are INSIDE the timed budget: a hung DB read
+    // can no longer park the edit forever before the pipeline even starts.
+    await withTimeout((async () => {
+      const brand = await loadBrand(userId);
+      const playbookFor = playbookPicker(await loadIntel(userId));
+      personal = await loadPersonalLayer(userId, `${edit.context ?? ""} ${lead?.title ?? ""}`).catch(() => null);
+      await generateViralClip({
+        ...edit, brand, playbookFor, userId, personal,
+        versions: targets.map((x) => x.version),
+        onStage: heartbeat,
+        onVersion: persistResult,
+        deadlineAt: Date.now() + limitMs,
+      });
+    })(), limitMs);
     console.log(`[ai] edit ${draftId}: ${aiMeter.calls - m0.calls} AI calls, ~${aiMeter.inTok - m0.inTok} input / ~${aiMeter.outTok - m0.outTok} output tokens`);
     void import("../storageSweep").then((m) => m.sweepStorage());
     void notifyUser(userId, {
@@ -141,22 +179,28 @@ async function processDraft(draftId: number, userId: number, params: EditParams 
     });
   } catch (err) {
     const raw = err instanceof Error ? err.message : String(err);
-    const friendly = friendlyProcessingError(raw === "PROCESSING_TIMEOUT" ? "timeout" : raw);
+    const timedOut = raw === "PROCESSING_TIMEOUT" || raw === "EDIT_BUDGET_EXCEEDED";
+    const friendly = timedOut ? EDIT_TIMEOUT_ERROR : friendlyProcessingError(raw);
     console.error(`[editor] processDraft ${draftId} failed:`, raw);
-    for (const t of targets) {
-      const draft = await getVideoDraft(t.id, userId).catch(() => null);
-      if (!draft) continue;
+    // Only unfinished versions fail. A version already pending_review stays.
+    for (const tg of targets) {
+      if (completed.has(tg.id)) continue;
+      const draft = await getVideoDraft(tg.id, userId).catch(() => null);
+      if (!draft || draft.status !== "generating") continue;
       const meta = parseMeta(draft);
-      // Mark as failed. Never loop or retry automatically — the user taps Retry.
-      await updateVideoDraft(t.id, userId, {
+      await updateVideoDraft(tg.id, userId, {
         status: "failed",
-        generationMetadata: { ...meta, processing: false, pairPending: false, error: friendly, errorDetail: raw.slice(0, 500), failed: true, failedAt: Date.now() },
+        generationMetadata: { ...meta, processing: false, pairPending: false, stage: "failed", stageAt: Date.now(), error: friendly, errorDetail: raw.slice(0, 500), failed: true, failedAt: Date.now() },
       }).catch(() => {});
     }
-    void notifyUser(userId, {
-      kind: "processing_failed", title: "Video couldn't be finished",
-      body: `${friendly} Tap to retry.`, url: `/review/${draftId}`, tag: `clip-fail-${draftId}`,
-    });
+    if (completed.size === 0) {
+      void notifyUser(userId, {
+        kind: "processing_failed", title: "Video couldn't be finished",
+        body: `${friendly} Tap to retry.`, url: `/review/${draftId}`, tag: `clip-fail-${draftId}`,
+      });
+    }
+  } finally {
+    stopKeepAlive();
   }
 }
 
@@ -191,7 +235,7 @@ export async function startDraftProcessing(draftId: number, userId: number, medi
     const title = total > 1 ? `${lead?.title ?? "Viral Clip"} — Part ${i + 1} of ${total}` : undefined;
     const id = i === 0 ? draftId : await createVideoDraft({
       userId, title, status: "generating", targetPlatforms: ["tiktok", "instagram"],
-      generationMetadata: { type: "viral_clip", stage: "editing", mediaKeys: groups[i], processing: true, error: null, context, part: i + 1, parts: total },
+      generationMetadata: freshRunMeta({ type: "viral_clip", mediaKeys: groups[i], context, part: i + 1, parts: total }),
     });
     if (i === 0) await updateVideoDraft(draftId, userId, { ...(title ? { title } : {}), generationMetadata: { ...meta, mediaKeys: groups[0], ...(total > 1 ? { part: 1, parts: total } : {}) } });
     await pairUp(id, userId);
@@ -199,7 +243,9 @@ export async function startDraftProcessing(draftId: number, userId: number, medi
   }
 }
 
-/** Boot recovery: a server restart kills in-flight edits — restart any that were mid-edit. */
+/** Boot recovery: a restart/OOM kills in-flight edits. Resume only edits
+ *  inside their deadline + attempt cap; older/exhausted pairs are marked
+ *  failed honestly ("tap Retry") instead of OOM-looping forever. */
 export async function resumeInterruptedEdits(): Promise<number> {
   const { getDb } = await import("../db");
   const { videoDrafts } = await import("../../drizzle/schema");
@@ -208,12 +254,28 @@ export async function resumeInterruptedEdits(): Promise<number> {
   if (!db) throw new Error("db not ready");
   const rows = await db.select().from(videoDrafts).where(eq(videoDrafts.status, "generating"));
   let n = 0;
+  const handled = new Set<number>();
   for (const d of rows) {
+    if (handled.has(d.id)) continue;
     const meta = parseMeta(d);
     const keys = (meta.mediaKeys as string[]) ?? [];
     if (meta.stage === "uploading" || keys.length === 0) continue;
-    // The Reels half of a pair still waiting on its first render is handled by its TikTok lead.
     if (d.platformVersion === "reels" && d.pairDraftId && rows.some((x) => x.id === d.pairDraftId && parseMeta(x).pairPending)) continue;
+    if (resumeVerdict(meta) === "fail") {
+      // Fail BOTH halves of the pair; media stays in durable storage for Retry.
+      const ids = [d.id, ...(d.pairDraftId ? [d.pairDraftId] : [])];
+      for (const id of ids) {
+        handled.add(id);
+        const row = rows.find((x) => x.id === id) ?? (await getVideoDraft(id, d.userId).catch(() => null));
+        if (row && row.status === "generating") {
+          await updateVideoDraft(id, d.userId, { status: "failed", generationMetadata: failedTimeoutMeta(parseMeta(row)) }).catch(() => {});
+        }
+      }
+      console.log(`[editor] edit ${d.id} exceeded deadline/attempts — marked failed for Retry`);
+      continue;
+    }
+    handled.add(d.id);
+    if (d.pairDraftId) handled.add(d.pairDraftId);
     void processDraft(d.id, d.userId, { mediaKeys: keys, feedback: (meta.lastFeedback as string) || undefined, both: meta.pairPending === true }, PROCESSING_LIMITS_MS.upload);
     n++;
   }
@@ -377,7 +439,7 @@ export const editorRouter = router({
       });
       if (!clean.length) throw new TRPCError({ code: "BAD_REQUEST", message: "The original footage for this edit is no longer available." });
       const style = (input.video?.style ?? (meta.editChoices as { style?: VideoStyle } | undefined)?.style ?? undefined) as VideoStyle | undefined;
-      await updateVideoDraft(input.draftId, ctx.user.id, { status: "generating", generationMetadata: { ...meta, processing: true, error: null, manualError: null } });
+      await updateVideoDraft(input.draftId, ctx.user.id, { status: "generating", generationMetadata: { ...freshRunMeta(meta), manualError: null } });
       void processManual(input.draftId, ctx.user.id, { shots: clean, style: style ?? DEFAULT_VIDEO_STYLE, hook: input.hook, lines });
       return { rerendering: true };
     }
@@ -420,7 +482,7 @@ export const editorRouter = router({
         if (mediaKeys.length === 0) throw new TRPCError({ code: "BAD_REQUEST", message: "Original media is no longer available" });
         await updateVideoDraft(draftId, ctx.user.id, {
           status: "generating",
-          generationMetadata: { ...meta, processing: true, error: null, ...(input.feedback ? { lastFeedback: input.feedback } : {}) },
+          generationMetadata: freshRunMeta({ ...meta, ...(input.feedback ? { lastFeedback: input.feedback } : {}) }),
         });
       } else {
         if (mediaKeys.length === 0) throw new TRPCError({ code: "BAD_REQUEST", message: "Select at least one photo or video" });
@@ -429,7 +491,7 @@ export const editorRouter = router({
           title: input.title ?? "Viral Clip",
           status: "generating",
           targetPlatforms: ["tiktok", "instagram"],
-          generationMetadata: { type: "viral_clip", mediaKeys, processing: true, error: null },
+          generationMetadata: freshRunMeta({ type: "viral_clip", mediaKeys }),
         });
         await pairUp(draftId, ctx.user.id);
       }
@@ -475,7 +537,7 @@ export const editorRouter = router({
       await updateVideoDraft(input.draftId, ctx.user.id, {
         status: "generating",
         rejectionReason: fb || "Optimize my way",
-        generationMetadata: { ...meta, processing: true, error: null, lastFeedback: feedback, rejectCount },
+        generationMetadata: freshRunMeta({ ...meta, lastFeedback: feedback, rejectCount }),
       });
       const prev = meta.editChoices as { shots?: { clip: number; start: number }[] } | undefined;
       const different = `${feedback}\nThe previous version's hook was "${draft.hookLine ?? ""}" and its on-screen lines were "${((meta.lines as string[]) ?? []).join(" / ")}". Write a clearly DIFFERENT hook, lines and caption.`;
@@ -503,7 +565,7 @@ export const editorRouter = router({
       const leadId = both && draft.platformVersion === "reels" && sib ? sib.id : draft.id;
       const reset = async (id: number) => {
         const d = await getVideoDraft(id, ctx.user.id);
-        if (d) await updateVideoDraft(id, ctx.user.id, { status: "generating", generationMetadata: { ...parseMeta(d), processing: true, error: null, failed: false, pairPending: both && id === leadId } });
+        if (d) await updateVideoDraft(id, ctx.user.id, { status: "generating", generationMetadata: { ...freshRunMeta(parseMeta(d)), pairPending: both && id === leadId } });
       };
       await reset(draft.id);
       if (both && sib) await reset(sib.id);
@@ -522,6 +584,10 @@ export const editorRouter = router({
       return {
         status: draft.status,
         processing: meta.processing === true,
+        stage: (meta.stage as string) ?? null,
+        stageLabel: stageLabel(meta.stage),
+        stageAt: (meta.stageAt as number) ?? null,
+        attempts: Number(meta.attempts ?? 0),
         error: (meta.error as string) ?? null,
         ready,
         clip: ready ? {
