@@ -26,7 +26,7 @@ export async function scanAndCreateProposals(): Promise<number> {
     const t = await getLiveTrends("TikTok", "general");
     trendLine = `topics: ${t.trendingTopics.join(", ")} | formats: ${t.viralFormats.join(", ")}`;
   } catch { /* optional */ }
-  const res = await invokeLLM({
+  const res = await invokeLLM({ model: "claude-haiku-4-5",
     messages: [
       { role: "system", content: "You are the POST self-evolving virality engine. Study what competing tools and creators do that outperforms the current playbook and propose upgrades. Output ONLY JSON." },
       { role: "user", content: `Current virality core:\n${current.map((r) => "- " + r.rule).join("\n")}\nTrending now: ${trendLine}.\nIdentify up to 3 NEW tactics/formats that currently outperform the core, each with a competitor signal, and propose a concrete rule upgrade. Do not repeat existing rules.` },

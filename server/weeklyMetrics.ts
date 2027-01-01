@@ -59,7 +59,7 @@ export async function runWeeklyMetricsScan() {
   // 3) Rewrite (replace, not append).
   let rewrite: { rules: { rule: string; category: string; from: number[]; change: string }[] } = { rules: [] };
   try {
-    const res = await invokeLLM({
+    const res = await invokeLLM({ model: "claude-haiku-4-5",
       messages: [
         { role: "system", content: `You maintain POST's Virality Core: a LEAN mandatory editing checklist for short-form video (max ${MAX_RULES} rules). Rewrite it as a whole — never just append. Merge duplicates and near-duplicates. Rules marked "strong" stay (sharpen wording if useful). Rules marked "weak" must be refined or replaced with a better technique. "neutral"/"insufficient" rules stay unless they duplicate another. Each rule must be achievable by a renderer that supports: cuts/jump cuts, punch-in zooms, xfade transitions, beat-synced cuts, timed text beats, note-style cards, reaction captions, a pinned label, an opening flash, an end prompt in the final 3s, a CTA card whose position (opening/mid/end) POST picks automatically per business+platform (never write a rule fixing the CTA position), background music. Output ONLY JSON.` },
         { role: "user", content: `Current core with measured evidence (lift = engagement vs videos without the rule):\n${stats.map((s) => `#${s.id} [${s.verdict}${s.lift !== null ? ` lift ${s.lift}` : ""}, n=${s.samples}] ${s.rule}`).join("\n")}\n\nReturn rules: [{rule, category (hook|pacing|retention|format|captions|engagement|structure), from: [ids it came from, [] if new], change: "kept"|"sharpened"|"merged"|"refined"|"replaced"|"new"}]` },

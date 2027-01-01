@@ -96,7 +96,7 @@ Return ONLY valid JSON with this exact structure:
 }`;
 
   const response = await invokeLLM({
-    model: "gpt-4o-mini",
+    model: "claude-haiku-4-5",
     messages: [
       {
         role: "system",

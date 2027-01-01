@@ -13,7 +13,7 @@ import { KEPT_CRAFT_RULES, isRuleAllowedForEditor } from "./viralityRuleAudit";
 import { viralityCoreRules } from "../drizzle/schema";
 import { eq, and} from "drizzle-orm";
 
-const MAX_PASSES = 4;
+const MAX_PASSES = 2; // free-tier budget: plan+review LLM calls per pass
 export type CoreRule = { id: number; rule: string; category: string | null };
 export type TimedBeat = { text: string; start: number; end: number; purpose: string };
 export type CorePlan = {
@@ -72,7 +72,7 @@ The renderer has NO picture-in-picture, screenshots or UI mockups: when a rule a
 TRUTH: never invent statistics, vote counts, comments, followers, prices, ratings or testimonials that are not in the brand facts or visible. When a rule wants proof/social proof, use truthful, verifiable framing (what is visible, a question, a real brand fact). Never invent footage.`;
 
 async function plan(rules: CoreRule[], ctx: { footage: string; brand: string; draft: CorePlan; sourceSec: number; lockCopy: boolean; personal?: boolean }, failures: RuleCheck[]): Promise<CorePlan> {
-  const res = await invokeLLM({
+  const res = await invokeLLM({ model: "claude-haiku-4-5",
     messages: [
       { role: "system", content: `You are POST's edit planner. The Virality Core below is a MANDATORY checklist: the edit must satisfy EVERY rule. Conditional rules ("when the concept allows…") must be applied whenever at all possible with this footage. ${RENDERER} Output ONLY JSON.` },
       { role: "user", content: `VIRALITY CORE (every rule mandatory):
@@ -111,7 +111,7 @@ export function hardChecks(rules: CoreRule[], p: CorePlan, actual?: { durationSe
       const shot = actual?.maxShotSec ?? p.maxShotSec;
       out.push({ id: r.id, kind: "hard", pass: shot <= hi + 0.7, note: `longest shot ${shot.toFixed(1)}s must be ≤ ${hi}s` });
     } else if (/9:16/.test(t)) {
-      out.push({ id: r.id, kind: "hard", pass: true, note: "renderer outputs 1080x1920 with lower-third captions" });
+      out.push({ id: r.id, kind: "hard", pass: true, note: "renderer outputs 720x1280 with lower-third captions" });
     } else if (/^end on a loop|open question/.test(t)) {
       const ok = /\?/.test(p.endPrompt) && (actual ? actual.endPromptInFinal3 : true);
       out.push({ id: r.id, kind: "hard", pass: ok, note: "final 3s must show an open question / loop prompt" });
@@ -131,7 +131,7 @@ export function hardChecks(rules: CoreRule[], p: CorePlan, actual?: { durationSe
 }
 
 async function aiReview(rules: CoreRule[], p: CorePlan, ctx: { footage: string }): Promise<RuleCheck[]> {
-  const res = await invokeLLM({
+  const res = await invokeLLM({ model: "claude-haiku-4-5",
     messages: [
       { role: "system", content: `You are a strict QA reviewer. Check the timed edit against EVERY rule. A rule passes only if the edit clearly satisfies it (conditional rules pass if applied, or if truly impossible for this footage — say why). Supported equivalents named in the renderer facts count as satisfying a rule. Any invented statistic, vote, comment or testimonial FAILS the rule it was used for. ${RENDERER} Output ONLY JSON.` },
       { role: "user", content: `Rules:\n${rules.map((r) => `#${r.id} ${r.rule}`).join("\n")}\n\nFootage: "${ctx.footage}"\nEdit: ${JSON.stringify(p)}` },

@@ -25,7 +25,7 @@ const FONT = [
   "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
 ].find((f) => fs.existsSync(f)) ?? "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
 const ACCENT = "0xFF2D55";
-const BIG = { maxBuffer: 1024 * 1024 * 64 };
+const BIG = { maxBuffer: 1024 * 1024 * 8, timeout: 240_000 }; // render ceiling + kill; small stderr buffer (free-tier memory)
 const FONT_DIRS = [path.resolve(import.meta.dirname, "../client/public/fonts"), path.resolve(import.meta.dirname, "public/fonts"), path.resolve(process.cwd(), "client/public/fonts")];
 function fontPath(id: TextLayerStyle["font"] | undefined): string {
   const f = VIDEO_FONTS.find((x) => x.id === id)?.file;
@@ -35,7 +35,7 @@ function fontPath(id: TextLayerStyle["font"] | undefined): string {
 }
 const ffColor = (hex: string) => (/^#[0-9a-f]{6}$/i.test(hex) ? `0x${hex.slice(1)}` : "white");
 /** Clamp a block's x center (fraction) inside the frame. */
-const xAt = (fx: number) => `'max(24,min(w-text_w-24,w*${fx.toFixed(3)}-text_w/2))'`;
+const xAt = (fx: number) => `'max(16,min(w-text_w-16,w*${fx.toFixed(3)}-text_w/2))'`;
 
 export type SourceClip = { path: string; duration: number; energy: number[]; isImage: boolean };
 export type Shot = { clip: number; start: number; dur: number; energy: number };
@@ -120,10 +120,10 @@ function textFilter(file: string, start: number, end: number, y: string, anim: P
   const k = anim === "fade" ? 0.35 : 0.14;
   const p = `min(1,max(0,(t-${start.toFixed(3)})/${k}))`;
   const alpha = `'${p}'`;
-  const yExpr = anim === "pop" ? `'${y}+40*(1-${p})'` : `'${y}'`;
-  const xExpr = x ?? (anim === "slide" ? `'(w-text_w)/2-120*(1-${p})'` : `'(w-text_w)/2'`);
-  const box = boxColor ? `box=1:boxcolor=${boxColor}:boxborderw=22:borderw=2:bordercolor=black@0.6` : "box=0:borderw=5:bordercolor=black@0.85:shadowcolor=black@0.6:shadowx=3:shadowy=3";
-  return `drawtext=fontfile=${font}:textfile=${file}:fontcolor=${fontColor}:fontsize=${size}:line_spacing=12:${box}:` +
+  const yExpr = anim === "pop" ? `'${y}+27*(1-${p})'` : `'${y}'`;
+  const xExpr = x ?? (anim === "slide" ? `'(w-text_w)/2-80*(1-${p})'` : `'(w-text_w)/2'`);
+  const box = boxColor ? `box=1:boxcolor=${boxColor}:boxborderw=15:borderw=2:bordercolor=black@0.6` : "box=0:borderw=5:bordercolor=black@0.85:shadowcolor=black@0.6:shadowx=3:shadowy=3";
+  return `drawtext=fontfile=${font}:textfile=${file}:fontcolor=${fontColor}:fontsize=${size}:line_spacing=8:${box}:` +
     `x=${xExpr}:y=${yExpr}:alpha=${alpha}:enable='between(t,${start.toFixed(3)},${end.toFixed(3)})'`;
 }
 
@@ -190,13 +190,13 @@ export async function renderProEdit(o: {
     const need = shotDurs[i];
     const start = Math.max(0, Math.min(s.start, Math.max(0, c.duration - need)));
     const zoom = c.isImage
-      ? "scale=w='trunc(1080*(1+0.06*t/3)/2)*2':h=-2:eval=frame,crop=1080:1920"
-      : pb.punchInZoom && (i + v) % 2 === 1 ? "scale=1188:-2,crop=1080:1920" : "null";
+      ? "scale=w='trunc(720*(1+0.06*t/3)/2)*2':h=-2:eval=frame,crop=720:1280"
+      : pb.punchInZoom && (i + v) % 2 === 1 ? "scale=792:-2,crop=720:1280" : "null";
     const f = path.join(o.workDir, `shot_${o.id}_${i}.mp4`);
     await execFileAsync("ffmpeg", ["-y", "-ss", String(start), "-t", String(need), ...(c.isImage ? ["-stream_loop", "-1"] : []), "-i", c.path,
-      "-vf", `${zoom},fps=30,format=yuv420p,setsar=1`,
+      "-vf", `${zoom},scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p,setsar=1`,
       "-af", "highpass=f=90,afftdn=nf=-28:nt=w,aresample=44100", "-ac", "2", "-t", String(need),
-      "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "aac", "-ar", "44100", f], BIG);
+      "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22", "-c:a", "aac", "-ar", "44100", f], BIG);
     shotFiles.push(f); tmp.push(f);
   }
 
@@ -209,17 +209,17 @@ export async function renderProEdit(o: {
   }
   const introFile = path.join(o.workDir, `intro_${o.id}.mp4`); tmp.push(introFile);
   const hookLines = wrap(o.hook.toUpperCase(), 16).split("\n");
-  const lineH = 112;
+  const lineH = 75;
   const hs = o.style?.hook, ls = o.style?.lines;
-  const y0 = (hs ? hs.y * 1920 : 960) - (hookLines.length * lineH) / 2;
-  const hookArgs = (txt: string, a: number, b: number, i: number) => textFilter(txt, a, b, String(Math.round(y0 + i * lineH)), pb.textAnimation, 92,
+  const y0 = (hs ? hs.y * 1280 : 640) - (hookLines.length * lineH) / 2;
+  const hookArgs = (txt: string, a: number, b: number, i: number) => textFilter(txt, a, b, String(Math.round(y0 + i * lineH)), pb.textAnimation, 61,
     hs && !hs.box ? "" : `${ACCENT}@0.92`, hs ? ffColor(hs.color) : "white", hs ? xAt(hs.x) : undefined, fontPath(hs?.font));
   const introText = hookLines.map((l, i) => hookArgs(tf(`hook${i}`, l), hookStart + i * hookStagger, introDur, i)).join(",");
   const hookOnSec = Number((hookStart + (hookLines.length - 1) * hookStagger + (pb.textAnimation === "fade" ? 0.35 : 0.14)).toFixed(2));
   const look = version === "tiktok" ? "eq=contrast=1.08:saturation=1.18" : "eq=contrast=1.03:saturation=1.06";
   await execFileAsync("ffmpeg", ["-y", "-loop", "1", "-t", String(introDur + 0.2), "-i", openerFile, "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", String(introDur),
-    "-filter_complex", `[0:v]scale=w='trunc(1080*(1+0.04*t)/2)*2':h=-2:eval=frame,crop=1080:1920,${look},${introText},fps=30,format=yuv420p,setsar=1[v]`,
-    "-map", "[v]", "-map", "1:a", "-t", String(introDur), "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "aac", "-ar", "44100", introFile], BIG);
+    "-filter_complex", `[0:v]scale=w='trunc(720*(1+0.04*t)/2)*2':h=-2:eval=frame,crop=720:1280,${look},${introText},fps=30,format=yuv420p,setsar=1[v]`,
+    "-map", "[v]", "-map", "1:a", "-t", String(introDur), "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22", "-c:a", "aac", "-ar", "44100", introFile], BIG);
 
   // 3) Stitch: xfade transitions + audio crossfades, synced text, music + ducking.
   const items = [introFile, ...shotFiles];
@@ -270,24 +270,24 @@ export async function renderProEdit(o: {
     const st = cuts[a] + 0.08;
     const en = Math.min(b < shots.length ? cuts[b] - 0.05 : total, ctaStart - 0.05);
     if (en - st < 0.4) continue;
-    overlays.push(textFilter(tf(`line${j}`, wrap(o.lines[j], 22)), st, en, ls ? `h*${ls.y.toFixed(3)}-text_h/2` : "h*0.70", pb.textAnimation, 64,
+    overlays.push(textFilter(tf(`line${j}`, wrap(o.lines[j], 22)), st, en, ls ? `h*${ls.y.toFixed(3)}-text_h/2` : "h*0.70", pb.textAnimation, 43,
       ls && !ls.box ? "" : "black@0.55", ls ? ffColor(ls.color) : "white", ls ? xAt(ls.x) : undefined, fontPath(ls?.font)));
   }
   (o.beats ?? []).forEach((b, k) => {
     const st = afterHook(Math.max(0.2, b.start), 0.22), en = Math.min(b.end, ctaStart - 0.05);
-    if (en - st >= 0.4) overlays.push(textFilter(tf(`beat${k}`, wrap(b.text, 20)), st, en, yOf(0.22), pb.textAnimation, 66, "0x111111@0.85"));
+    if (en - st >= 0.4) overlays.push(textFilter(tf(`beat${k}`, wrap(b.text, 20)), st, en, yOf(0.22), pb.textAnimation, 44, "0x111111@0.85"));
   });
   (o.cards ?? []).forEach((b, k) => {
     const en = Math.min(b.end, ctaStart - 0.05);
-    if (en - b.start >= 0.4 && !hitsCta(b.start, en)) overlays.push(textFilter(tf(`card${k}`, wrap(b.text, 18)), b.start, en, yOf(0.4), "pop", 62, "white@0.96", "0x1C1C1E"));
+    if (en - b.start >= 0.4 && !hitsCta(b.start, en)) overlays.push(textFilter(tf(`card${k}`, wrap(b.text, 18)), b.start, en, yOf(0.4), "pop", 41, "white@0.96", "0x1C1C1E"));
   });
   (o.reactions ?? []).forEach((b, k) => {
     const en = Math.min(b.end, ctaStart - 0.05);
-    if (en - b.start >= 0.4) overlays.push(textFilter(tf(`react${k}`, wrap(b.text, 20)), b.start, en, yOf(0.84), "fade", 44, "black@0.6", "0xFFD60A", "'60'"));
+    if (en - b.start >= 0.4) overlays.push(textFilter(tf(`react${k}`, wrap(b.text, 20)), b.start, en, yOf(0.84), "fade", 29, "black@0.6", "0xFFD60A", "'40'"));
   });
-  if (o.pinned) overlays.push(textFilter(tf("pin", o.pinned.toUpperCase()), 0.1, ctaStart - 0.05, "h*0.065", "fade", 40, `${ACCENT}@0.85`));
-  if (o.endPrompt) overlays.push(textFilter(tf("endq", wrap(o.endPrompt, 22)), ctaStart, total + 1, yOf(0.26), pb.textAnimation, 64, "black@0.6"));
-  if (o.cta && ctaWin) overlays.push(textFilter(tf("cta", wrap(o.cta.toUpperCase(), 18)), ctaWin[0], ctaWin[1], yOf(0.4), pb.textAnimation, version === "tiktok" ? 84 : 76, `${ACCENT}@0.95`));
+  if (o.pinned) overlays.push(textFilter(tf("pin", o.pinned.toUpperCase()), 0.1, ctaStart - 0.05, "h*0.065", "fade", 27, `${ACCENT}@0.85`));
+  if (o.endPrompt) overlays.push(textFilter(tf("endq", wrap(o.endPrompt, 22)), ctaStart, total + 1, yOf(0.26), pb.textAnimation, 43, "black@0.6"));
+  if (o.cta && ctaWin) overlays.push(textFilter(tf("cta", wrap(o.cta.toUpperCase(), 18)), ctaWin[0], ctaWin[1], yOf(0.4), pb.textAnimation, version === "tiktok" ? 56 : 51, `${ACCENT}@0.95`));
   fc.push(`[${vPrev}]${overlays.length ? overlays.join(",") : "null"}[vout]`);
   if (musicBed) {
     const m = items.length;
@@ -301,7 +301,7 @@ export async function renderProEdit(o: {
     fc.push(`[${aPrev}]anull[aout]`);
   }
   args.push("-filter_complex", fc.join(";"), "-map", "[vout]", "-map", "[aout]", "-t", total.toFixed(3),
-    "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p", "-r", "30",
+    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p", "-r", "30",
     "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-movflags", "+faststart", o.outPath);
   try {
     await execFileAsync("ffmpeg", args, BIG);

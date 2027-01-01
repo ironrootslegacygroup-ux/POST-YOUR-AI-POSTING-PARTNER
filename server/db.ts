@@ -45,7 +45,7 @@ if (_isPlaceholderDatabaseUrl && process.env.DB_PASSWORD) {
 export async function getDb() {
   if (!_db && process.env.DATABASE_URL) {
     try {
-      const url = process.env.DATABASE_URL; _db = drizzle(new Pool({ connectionString: url, max: 5, ssl: url.includes("supabase") || url.includes("sslmode=require") ? { rejectUnauthorized: false } : undefined }));
+      const url = process.env.DATABASE_URL; _db = drizzle(new Pool({ connectionString: url, max: 5, connectionTimeoutMillis: 10_000, statement_timeout: 30_000, query_timeout: 30_000, ssl: url.includes("supabase") || url.includes("sslmode=require") ? { rejectUnauthorized: false } : undefined }));
     } catch (error) {
       console.warn("[Database] Failed to connect:", error);
       _db = null;

@@ -146,10 +146,17 @@ async function fetchTrack(t: OvAudio): Promise<string | null> {
     const a = await fetch(t.url, { signal: AbortSignal.timeout(90000) });
     if (!a.ok) return null;
     if (Number(a.headers.get("content-length") ?? 0) > MAX_DOWNLOAD_BYTES) { await a.body?.cancel(); return null; }
-    const buf = Buffer.from(await a.arrayBuffer());
-    if (buf.length <= 10_000 || buf.length > MAX_DOWNLOAD_BYTES) return null;
+    if (!a.body) return null;
     const tmp = `${file}.part`;
-    fs.writeFileSync(tmp, buf);
+    // Stream to disk with a hard byte cap — never buffer the track in memory.
+    const { Readable } = await import("node:stream");
+    const { pipeline } = await import("node:stream/promises");
+    let seen = 0;
+    const counter = async function* (src: AsyncIterable<Uint8Array>) {
+      for await (const chunk of src) { seen += chunk.length; if (seen > MAX_DOWNLOAD_BYTES) throw new Error("track too large"); yield chunk; }
+    };
+    await pipeline(counter(Readable.fromWeb(a.body as never) as AsyncIterable<Uint8Array>), fs.createWriteStream(tmp));
+    if (seen <= 10_000) { fs.rmSync(tmp, { force: true }); return null; }
     if (!(await decodes(tmp))) { fs.rmSync(tmp, { force: true }); return null; }
     fs.renameSync(tmp, file);
     return file;
@@ -219,7 +226,7 @@ export function pickMusic(mood: string, seed: number): Promise<MusicTrack | null
 export async function detectBeats(file: string): Promise<number[]> {
   const SR = 11025, HOP = 256;
   const { stdout } = await execFileAsync("ffmpeg", ["-v", "error", "-i", file, "-t", "120", "-ac", "1", "-ar", String(SR), "-f", "f32le", "-"],
-    { encoding: "buffer", maxBuffer: 1024 * 1024 * 64 }) as unknown as { stdout: Buffer };
+    { encoding: "buffer", maxBuffer: 1024 * 1024 * 16, timeout: 60_000 }) as unknown as { stdout: Buffer };
   const samples = new Float32Array(stdout.buffer, stdout.byteOffset, Math.floor(stdout.byteLength / 4));
   const env: number[] = [];
   for (let i = 0; i + HOP <= samples.length; i += HOP) {

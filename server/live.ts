@@ -88,7 +88,7 @@ function serial<T>(sid: number, fn: () => Promise<T>): Promise<T> {
 
 // ── Scoring ───────────────────────────────────────────────────────────────────
 async function scoreSegment(file: string, dur: number): Promise<number> {
-  const [audio, motion] = await Promise.all([analyzeAudioEnergy(file), analyzeVisualEnergy(file, dur)]);
+  const audio = await analyzeAudioEnergy(file); const motion = await analyzeVisualEnergy(file, dur); // sequential: one ffmpeg at a time
   const a = audio.length ? Math.max(...audio) : 0;
   const m = motion.reduce((x, y) => x + y, 0) / Math.max(1, dur);
   return Number((0.55 * Math.min(1, a * 2.2) + 0.45 * Math.min(1, m * 1.6)).toFixed(3));
@@ -233,7 +233,7 @@ export async function buildOriginal(sid: number): Promise<{ key: string; url: st
   const list = path.join(dirOf(sid), "concat.txt");
   await fs.promises.writeFile(list, d.segs.map((x) => `file '${path.join(root(), x.key)}'`).join("\n"));
   const key = keyOf(sid, `original_${sid}.mp4`);
-  await execFileAsync("ffmpeg", ["-y", "-f", "concat", "-safe", "0", "-i", list, "-c", "copy", "-movflags", "+faststart", path.join(root(), key)], { maxBuffer: 1 << 26 });
+  await execFileAsync("ffmpeg", ["-y", "-f", "concat", "-safe", "0", "-i", list, "-c", "copy", "-movflags", "+faststart", path.join(root(), key)], { maxBuffer: 1024 * 1024 * 8 });
   await fs.promises.unlink(list).catch(() => {});
   await saveSession(sid, { status: "awaiting_save", originalKey: key, endedAt: new Date() });
   return { key, url: publicUrlForKey(key), bytes: (await fs.promises.stat(path.join(root(), key))).size };
@@ -303,8 +303,8 @@ export function registerLiveRoutes(app: Express) {
     const out = path.join(dir, segName(n));
     await fs.promises.writeFile(raw, body);
     try {
-      await execFileAsync("ffmpeg", ["-y", "-i", raw, "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
-        "-vf", "scale='min(1080,iw)':-2", "-r", "30", "-c:a", "aac", "-ar", "44100", "-ac", "2", "-movflags", "+faststart", out], { maxBuffer: 1 << 26 });
+      await execFileAsync("ffmpeg", ["-y", "-i", raw, "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
+        "-vf", "scale='min(720,iw)':-2", "-r", "30", "-c:a", "aac", "-ar", "44100", "-ac", "2", "-movflags", "+faststart", out], { maxBuffer: 1024 * 1024 * 8 });
     } catch {
       return res.status(422).json({ error: "bad_segment" });
     } finally {

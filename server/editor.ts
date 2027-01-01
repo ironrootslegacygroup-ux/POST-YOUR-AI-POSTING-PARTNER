@@ -6,7 +6,7 @@
  * compute a 0-100 Virality Score. Everything is temporary (under .data/uploads),
  * intended to be deleted after posting.
  */
-import { execFfmpegSafe, memLimit } from "./ffmpegLimits";
+import { execFfmpegSafe } from "./ffmpegLimits";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -26,6 +26,7 @@ import { enforceCore, hardChecks, sanitizePersonalPlan, loadCoreRules, type Core
 import { chooseCtaPlacement, type PlatformVersion, type CtaPlacement as CtaPlacementT } from "./ctaPlacement";
 import type { ManualShot, VideoStyle } from "@shared/videoStyle";
 import { gradeFor, selfCheckCopy, type SelfCheck } from "./viralityGrade";
+import { runVersionsSequential } from "./editGuard";
 
 export type Brand = {
   niche?: string; brandVoice?: string; targetAudience?: string; avoidTopics?: string; topThemes?: string; customContext?: string;
@@ -173,6 +174,32 @@ export async function ffprobeDuration(file: string): Promise<number> {
   }
 }
 
+/** Video stream facts for the normalize-skip decision. */
+export async function probeVideo(file: string): Promise<{ codec: string; width: number; height: number }> {
+  try {
+    const { stdout } = await execFileAsync("ffprobe", [
+      "-v", "error", "-select_streams", "v:0",
+      "-show_entries", "stream=codec_name,width,height:stream_tags=rotate:stream_side_data=rotation",
+      "-of", "json", file,
+    ], { timeout: 60_000 });
+    const s = (JSON.parse(stdout as string).streams?.[0] ?? {}) as { codec_name?: string; width?: number; height?: number; tags?: { rotate?: string }; side_data_list?: { rotation?: number }[] };
+    let w = s.width ?? 0, h = s.height ?? 0;
+    const rot = Math.abs(Number(s.tags?.rotate ?? s.side_data_list?.[0]?.rotation ?? 0)) % 180;
+    if (rot === 90) [w, h] = [h, w];
+    return { codec: s.codec_name ?? "", width: w, height: h };
+  } catch { return { codec: "", width: 0, height: 0 }; }
+}
+
+/**
+ * Skip the full normalize re-encode when the source is already an H.264
+ * video the shot renderer can seek/scale directly. Normalize was ~150s of
+ * a 220s attempt for a 2.7MB clip (full-length 1080p encode on 0.1 CPU);
+ * shot extraction only encodes the selected seconds at 720x1280 ultrafast.
+ */
+export function normalizeSkippable(v: { codec: string; width: number; height: number }): boolean {
+  return v.codec === "h264" && v.width > 0 && v.height > 0 && v.width <= 2160 && v.height <= 3840;
+}
+
 /**
  * Per-second audio energy via ffmpeg astats RMS. Returns a linear-amplitude
  * value (0..1) for each ~1-second window across the whole file.
@@ -184,7 +211,7 @@ export async function analyzeAudioEnergy(file: string): Promise<number[]> {
       "-vn", "-i", file, "-af",
       `aresample=44100,asetnsamples=n=44100:p=0,astats=metadata=1:reset=1,ametadata=mode=print:key=lavfi.astats.Overall.RMS_level:file=${meta}`,
       "-f", "null", "-",
-    ], { maxBuffer: 1024 * 1024 * 32 });
+    ], { maxBuffer: 1024 * 1024 * 4, timeout: 60_000 });
     const txt = await fs.promises.readFile(meta, "utf8").catch(() => "");
     const vals: number[] = [];
     for (const m of txt.matchAll(/RMS_level=(-?[\d.]+|-?inf)/gi)) {
@@ -210,9 +237,9 @@ export async function analyzeVisualEnergy(file: string, duration: number, fast =
   try {
     await execFileAsync("ffmpeg", [
       ...(fast ? ["-skip_frame", "nokey"] : []), "-i", file, "-vf",
-      `${fast ? "scale=160:-2," : ""}select='gt(scene,0.05)',metadata=mode=print:file=${meta}`,
+      `scale=160:-2,select='gt(scene,0.05)',metadata=mode=print:file=${meta}`,
       "-an", "-f", "null", "-",
-    ], { maxBuffer: 1024 * 1024 * 64 });
+    ], { maxBuffer: 1024 * 1024 * 4, timeout: 60_000 });
     const txt = await fs.promises.readFile(meta, "utf8").catch(() => "");
     const lines = txt.split("\n");
     for (let i = 0; i < lines.length; i++) {
@@ -245,7 +272,7 @@ async function analyzeScenes(file: string, duration: number): Promise<number> {
   try {
     const { stderr } = await execFileAsync("ffmpeg", [
       "-i", file, "-filter:v", "select='gt(scene,0.4)',showinfo", "-f", "null", "-",
-    ], { maxBuffer: 1024 * 1024 * 32 });
+    ], { maxBuffer: 1024 * 1024 * 8 });
     const matches = stderr.match(/pts_time:/g);
     const count = matches ? matches.length : 0;
     const density = duration > 0 ? count / duration : 0;
@@ -430,15 +457,15 @@ export async function pickOpener(clips: SourceClip[]): Promise<{ clip: number; s
 /** Normalize a single media file (video or image) to a 9:16 mp4 segment. */
 async function normalizeTo916(input: string, outPath: string, isImage: boolean, range?: [number, number]): Promise<void> {
   const r = range ? ["-ss", String(range[0]), "-t", String(range[1])] : [];
-  const vf = "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=30,format=yuv420p";
+  const vf = "scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=30,format=yuv420p"; // 720x1280: free-tier memory (OOM Jan 1); platforms upscale
   const args = isImage
     ? ["-y", "-loop", "1", "-t", "3", "-i", input, "-f", "lavfi", "-t", "3", "-i", "anullsrc=r=44100:cl=stereo",
-       "-map", "0:v", "-map", "1:a", "-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", "-ar", "44100", "-t", "3", outPath]
+       "-map", "0:v", "-map", "1:a", "-vf", vf, "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-ar", "44100", "-t", "3", outPath]
     : (await hasAudio(input))
-      ? ["-y", ...r, "-i", input, "-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", "-ar", "44100", outPath]
+      ? ["-y", ...r, "-i", input, "-vf", vf, "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-ar", "44100", outPath]
       : ["-y", ...r, "-i", input, "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-map", "0:v", "-map", "1:a", "-vf", vf,
-         "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", "-ar", "44100", "-shortest", outPath];
-  await execFileAsync("ffmpeg", args, { maxBuffer: 1024 * 1024 * 32 });
+         "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-ar", "44100", "-shortest", outPath];
+  await execFileAsync("ffmpeg", args, { maxBuffer: 1024 * 1024 * 8 });
 }
 
 const IMAGE_EXT = /\.(png|jpe?g|webp|gif|heic|heif)$/i;
@@ -448,7 +475,7 @@ const LONG_WINDOW_SEC = 12;
 
 /** Start times of the strongest non-overlapping windows in a long video (audio RMS + keyframe motion). */
 async function strongestWindows(file: string, duration: number): Promise<number[]> {
-  const [a, v] = await Promise.all([analyzeAudioEnergy(file), analyzeVisualEnergy(file, duration, true)]);
+  const a = await analyzeAudioEnergy(file); const v = await analyzeVisualEnergy(file, duration, true); // sequential: one ffmpeg at a time
   const na = normalize(a.length ? a : [0]), nv = normalize(v);
   const n = Math.ceil(duration);
   const e = Array.from({ length: n }, (_, k) => (na[k] ?? 0) + (nv[k] ?? 0));
@@ -472,21 +499,28 @@ const WHISPER_NOISE = /^(((thank you|thanks)( so much)? for watching|you|thank y
  * Transcribe the first video's audio via the AI sidecar (Whisper).
  * Best-effort: returns "" on any failure so the pipeline never breaks.
  */
+/** Transcription only when a real provider is configured — never probe a dead localhost sidecar. */
+export function transcriptionConfigured(env: NodeJS.ProcessEnv = process.env): boolean {
+  return !!(env.OPENAI_API_KEY || env.AI_SIDECAR_URL);
+}
+
 async function transcribe(videoPath: string): Promise<string> {
+  if (!transcriptionConfigured()) return "";
   try {
     const audio = path.join(WORK, `aud_${crypto.randomUUID().slice(0, 8)}.mp3`);
     await execFileAsync("ffmpeg", ["-y", "-i", videoPath, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "64k", audio], { maxBuffer: 1024 * 1024 * 16 });
     const resp = ENV.openaiApiKey
       ? await (async () => {
           const form = new FormData();
-          form.append("file", new Blob([await fs.promises.readFile(audio)], { type: "audio/mpeg" }), "audio.mp3");
+          form.append("file", await (fs as unknown as { openAsBlob: (p: string, o: { type: string }) => Promise<Blob> }).openAsBlob(audio, { type: "audio/mpeg" }), "audio.mp3");
           form.append("model", "gpt-4o-mini-transcribe");
-          return fetch("https://api.openai.com/v1/audio/transcriptions", { method: "POST", headers: { Authorization: `Bearer ${ENV.openaiApiKey}` }, body: form });
+          return fetch("https://api.openai.com/v1/audio/transcriptions", { method: "POST", headers: { Authorization: `Bearer ${ENV.openaiApiKey}` }, body: form, signal: AbortSignal.timeout(30_000) });
         })()
       : await fetch(`${ENV.aiSidecarUrl.replace(/\/$/, "")}/_ai/transcribe`, {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ audioPath: audio }),
+          signal: AbortSignal.timeout(30_000),
         });
     fs.promises.unlink(audio).catch(() => {});
     if (!resp.ok) return "";
@@ -561,17 +595,23 @@ export async function generateViralClip(params: {
   content?: { hook: string; lines: string[]; caption: string; hashtags: string[]; business?: string }; // user's edit: skip AI copy
   variant?: number;
   avoidShots?: { clip: number; start: number }[];
-  versions?: PlatformVersion[]; // default: TikTok + Reels/Facebook, rendered in parallel
+  versions?: PlatformVersion[]; // default: TikTok first, then Reels/Facebook (sequential, free-tier memory)
   userId?: number; personal?: PersonalLayer | null;              // for per-business/platform CTA placement learning
+  onStage?: (stage: string) => void | Promise<void>;              // persisted heartbeat (meta.stage/stageAt)
+  onVersion?: (result: EditResult) => void | Promise<void>;       // persist each finished version immediately
+  deadlineAt?: number;                                            // wall-clock budget; abort between stages
 }): Promise<EditResult[]> {
-  const resolved = await Promise.all(params.mediaKeys.map((k) => ensureLocalFile(k)));
+  const checkDeadline = () => { if (params.deadlineAt && Date.now() > params.deadlineAt) throw new Error("EDIT_BUDGET_EXCEEDED"); };
+  await params.onStage?.("restoring");
+  const resolved: (string | null)[] = [];
+  for (const k of params.mediaKeys) resolved.push(await ensureLocalFile(k)); // sequential restores: no parallel downloads in memory
   const paths = resolved.filter((p): p is string => !!p);
   if (paths.length === 0) throw new Error("No valid media files found for editing");
   const id = crypto.randomUUID().slice(0, 10);
   const work: string[] = [];
   const t0 = Date.now();
-  const stage = (name: string) => console.log(`[editor] ${id} ${name} +${Math.round((Date.now() - t0) / 1000)}s`);
-  stage("start"); const personal: PersonalLayer | null = params.personal ?? (params.userId ? await loadPersonalLayer(params.userId, params.context ?? "").catch(() => null) : null);
+  const stage = async (name: string) => { console.log(`[editor] ${id} ${name} +${Math.round((Date.now() - t0) / 1000)}s`); checkDeadline(); await params.onStage?.(name); };
+  await stage("normalizing"); const personal: PersonalLayer | null = params.personal ?? (params.userId ? await loadPersonalLayer(params.userId, params.context ?? "").catch(() => null) : null);
  const isPersonal = !!personal || /1151|phase-one|manual baseline/i.test(params.context ?? "");
 
   // 1) Normalize every upload to a 9:16 segment (manual trim applies to the first clip).
@@ -595,12 +635,19 @@ export async function generateViralClip(params: {
         }
         continue;
       }
+      const hasTrim = i === 0 && params.trimStart !== undefined && params.trimEnd !== undefined && params.trimEnd > params.trimStart;
+      if (!hasTrim && normalizeSkippable(await probeVideo(paths[i]))) {
+        // Source used as-is; render shots scale/crop to 720x1280 per segment.
+        clips.push({ path: paths[i], duration: srcDur, energy: [], isImage: false });
+        clipSources.push({ src: i, offset: 0 });
+        continue;
+      }
     }
     await normalizeTo916(paths[i], seg, isImage);
     let file = seg;
     if (i === 0 && !isImage && params.trimStart !== undefined && params.trimEnd !== undefined && params.trimEnd > params.trimStart) {
       file = path.join(WORK, `segt_${id}.mp4`);
-      await execFileAsync("ffmpeg", ["-y", "-ss", String(params.trimStart), "-to", String(params.trimEnd), "-i", seg, "-c", "copy", file], { maxBuffer: 1024 * 1024 * 32 });
+      await execFileAsync("ffmpeg", ["-y", "-ss", String(params.trimStart), "-to", String(params.trimEnd), "-i", seg, "-c", "copy", file], { maxBuffer: 1024 * 1024 * 8 });
       work.push(seg);
     }
     work.push(file);
@@ -609,13 +656,17 @@ export async function generateViralClip(params: {
     clipSources.push({ src: i, offset: file === seg ? 0 : params.trimStart ?? 0 });
   }
 
-  stage("normalized");
+  await stage("analyzing");
   // 2) Strongest-moment analysis per clip: audio RMS + visual dynamism, normalized across ALL clips.
-  const raw = await Promise.all(clips.map(async (c) => {
-    if (c.isImage) return { a: [] as number[], v: [] as number[] };
-    const [a, v] = await Promise.all([analyzeAudioEnergy(c.path), analyzeVisualEnergy(c.path, c.duration)]);
-    return { a, v };
-  }));
+  // Sequential analysis: one ffmpeg at a time (free-tier memory; parallel
+  // per-clip decodes were part of the Jan 1 OOM).
+  const raw: { a: number[]; v: number[] }[] = [];
+  for (const c of clips) {
+    if (c.isImage) { raw.push({ a: [], v: [] }); continue; }
+    const a = await analyzeAudioEnergy(c.path);
+    const v = await analyzeVisualEnergy(c.path, c.duration);
+    raw.push({ a, v });
+  }
   const maxA = Math.max(1e-9, ...raw.flatMap((r) => r.a));
   const maxV = Math.max(1e-9, ...raw.flatMap((r) => r.v));
   clips.forEach((c, i) => {
@@ -626,10 +677,10 @@ export async function generateViralClip(params: {
   const all = clips.flatMap((c) => c.energy);
   const peakE = Math.max(1e-9, ...all);
   const activeRatio = all.length ? all.filter((e) => e >= peakE * 0.25).length / all.length : 0.6;
-  const sceneDensity = clips[0].isImage ? 0.3 : await analyzeScenes(clips[0].path, clips[0].duration);
+  const sceneDensity = clips[0].isImage ? 0.3 : Number((raw[0].v.reduce((s, x) => s + x, 0) / Math.max(1, clips[0].duration)).toFixed(3)); // from visual buckets; no extra decode pass
   const opener = await pickOpener(clips);
 
-  stage("analyzed");
+  await stage("writing");
   // 3) Speech + what's visible, then brand-aware content (picks the business).
   let transcript = params.captionText;
   if (transcript === undefined) {
@@ -645,7 +696,7 @@ export async function generateViralClip(params: {
   const lines = params.content ? params.content.lines.filter((l) => l.trim())
     : params.captionText?.trim() ? [params.captionText.trim()] : (content.lines?.length ? content.lines : [content.onScreen || hookText]);
 
-  stage("copy written");
+  await stage("planning");
   // 4) Current editing playbook for that business's niche -> CC0 music -> pro render.
   const playbook = params.playbookFor ? params.playbookFor(content.business || "") : DEFAULT_PLAYBOOK;
   const music = await pickMusic(playbook.musicMood, parseInt(id.slice(0, 6), 16)).catch(() => null);
@@ -681,7 +732,7 @@ export async function generateViralClip(params: {
       console.log(`[editor] ${id} self-check: ${sc.check.scoreBefore} -> ${sc.check.scoreAfter} (ceiling ${sc.check.ceiling}, ${sc.check.passes} fix pass${sc.check.passes === 1 ? "" : "es"})${sc.check.footageNote ? " — footage-limited" : ""}`);
     }
   }
-  stage("self-checked");
+  await stage("planning");
   const rules = await loadCoreRules();
   const biz = b?.businesses?.find((x) => x.name === content.business) ?? b?.businesses?.[0];
   const contentType = `${biz?.type ?? ""} ${biz?.niche ?? b?.niche ?? ""} ${visual}`;
@@ -689,6 +740,7 @@ export async function generateViralClip(params: {
   const hasSpeech = !!(transcript && transcript.trim());
 
   const renderVersion = async (version: PlatformVersion): Promise<EditResult> => {
+    await stage(`rendering-${version}`);
     const vid = `${id}${version[0]}`;
     const outKey = `edited/clip_${vid}.mp4`;
     const outPath = path.join(ROOT, outKey);
@@ -722,7 +774,9 @@ export async function generateViralClip(params: {
     compliance.allPassed = compliance.checks.every((c) => c.pass);
     // Rendered clip goes durable immediately: Review Queue playback/download
     // must survive Render restarts/deploys.
-    await storageUploadFile(outKey, outPath, "video/mp4");
+    await stage("uploading");
+    await storageUploadFile(outKey, outPath, "video/mp4", 120_000);
+    await stage("scoring");
     const onScreen = plan.lines.join(" ");
     // Final score = the same grader Edit uses, on the real render (no inflated numbers).
     const graded = await gradeFor({
@@ -760,9 +814,10 @@ export async function generateViralClip(params: {
     };
   };
   try {
-    // Under ~12GB, render TikTok then Reels (each final render decodes every shot at once); bigger hosts go parallel.
-    if (memLimit() < 12e9) { const out: EditResult[] = []; for (const v of versions) out.push(await renderVersion(v)); return out; }
-    return await Promise.all(versions.map(renderVersion));
+    // Always sequential, TikTok first, each version handed to the caller the
+    // moment it finishes — a finished version is never held hostage by the
+    // second render (or by an OOM during it).
+    return await runVersionsSequential(versions, renderVersion, params.onVersion, checkDeadline);
   } finally {
     for (const f of work) fs.promises.unlink(f).catch(() => {});
   }
@@ -777,7 +832,8 @@ export async function renderManualEdit(o: {
   mediaKeys: string[]; shots: ManualShot[]; style: VideoStyle; version: PlatformVersion;
   hook: string; lines: string[]; prev: Record<string, unknown>; playbook: Playbook;
 }): Promise<{ key: string; url: string; durationSec: number; editChoices: Record<string, unknown> }> {
-  const paths = await Promise.all(o.mediaKeys.map(async (k) => (await ensureLocalFile(k)) ?? keyToPath(k)));
+  const paths: string[] = [];
+  for (const k of o.mediaKeys) paths.push((await ensureLocalFile(k)) ?? keyToPath(k));
   const id = crypto.randomUUID().slice(0, 10);
   const work: string[] = [];
   const pad = 0.8; // xfade overlap + safety
@@ -808,7 +864,7 @@ export async function renderManualEdit(o: {
       clipSources: o.shots.map((sh) => ({ src: sh.src, offset: sh.start })),
       style: o.style,
     });
-    await storageUploadFile(outKey, path.join(ROOT, outKey), "video/mp4");
+    await storageUploadFile(outKey, path.join(ROOT, outKey), "video/mp4", 120_000);
     return {
       key: outKey, url: publicUrlForKey(outKey), durationSec: r.durationSec,
       editChoices: { ...o.prev, ...r.editChoices, musicFile: musicPath, hasSpeech: prev.hasSpeech ?? true, playbookUsed: prev.playbookUsed ?? o.playbook },

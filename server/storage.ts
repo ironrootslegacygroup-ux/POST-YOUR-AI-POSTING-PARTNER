@@ -28,7 +28,7 @@ import { pipeline } from "node:stream/promises";
 import { ENV } from "./_core/env";
 
 const UPLOAD_ROOT = path.resolve(process.cwd(), ".data", "uploads");
-export const PART_BYTES = 40 * 1024 * 1024;
+export const PART_BYTES = 16 * 1024 * 1024; // streamed in slices; never a whole-file buffer
 
 export function getUploadRoot(): string {
   return UPLOAD_ROOT;
@@ -86,11 +86,12 @@ function authHeaders(extra: Record<string, string> = {}): Record<string, string>
   return { apikey: k, Authorization: `Bearer ${k}`, ...extra };
 }
 
-async function putObject(key: string, body: Buffer | fs.ReadStream, contentType: string, size?: number): Promise<void> {
+async function putObject(key: string, body: Buffer | fs.ReadStream, contentType: string, size?: number, timeoutMs = 60_000): Promise<void> {
   const init: RequestInit & { duplex?: string } = {
     method: "POST",
     headers: authHeaders({ "Content-Type": contentType, "x-upsert": "true", ...(size ? { "Content-Length": String(size) } : {}) }),
     body: body as never,
+    signal: AbortSignal.timeout(timeoutMs),
   };
   if (body instanceof fs.ReadStream) init.duplex = "half";
   const res = await fetch(objectUrl(key), init);
@@ -98,14 +99,14 @@ async function putObject(key: string, body: Buffer | fs.ReadStream, contentType:
 }
 
 async function getObject(key: string): Promise<Response | null> {
-  const res = await fetch(objectUrl(key), { headers: authHeaders() });
+  const res = await fetch(objectUrl(key), { headers: authHeaders(), signal: AbortSignal.timeout(60_000) });
   if (res.status === 404 || res.status === 400) return null;
   if (!res.ok) throw new Error(`Supabase download failed for ${key}: ${res.status}`);
   return res;
 }
 
 async function deleteObject(key: string): Promise<void> {
-  await fetch(objectUrl(key), { method: "DELETE", headers: authHeaders() }).catch(() => {});
+  await fetch(objectUrl(key), { method: "DELETE", headers: authHeaders(), signal: AbortSignal.timeout(60_000) }).catch(() => {});
 }
 
 type Manifest = { parts: number; size: number; contentType: string };
@@ -113,25 +114,22 @@ const manifestKey = (key: string) => `${key}.sbmanifest.json`;
 const partKey = (key: string, i: number) => `${key}.sbpart${i + 1}`;
 
 /** Upload a local file to durable storage under an exact key (parted if large). No-op (warn) when unconfigured. */
-export async function storageUploadFile(key: string, localPath: string, contentType = mimeForKey(key)): Promise<boolean> {
+export async function storageUploadFile(key: string, localPath: string, contentType = mimeForKey(key), timeoutMs = 120_000): Promise<boolean> {
   const norm = normalizeKey(key);
   if (!durableConfigured()) { warnLocalOnly(); return false; }
   const size = fs.statSync(localPath).size;
   if (size <= PART_BYTES) {
-    await putObject(norm, fs.createReadStream(localPath), contentType, size);
+    await putObject(norm, fs.createReadStream(localPath), contentType, size, timeoutMs);
     await deleteObject(manifestKey(norm));
     return true;
   }
   const parts = Math.ceil(size / PART_BYTES);
-  const fd = await fs.promises.open(localPath, "r");
-  try {
-    for (let i = 0; i < parts; i++) {
-      const len = Math.min(PART_BYTES, size - i * PART_BYTES);
-      const buf = Buffer.alloc(len);
-      await fd.read(buf, 0, len, i * PART_BYTES);
-      await putObject(partKey(norm, i), buf, "application/octet-stream", len);
-    }
-  } finally { await fd.close(); }
+  for (let i = 0; i < parts; i++) {
+    const start = i * PART_BYTES;
+    const len = Math.min(PART_BYTES, size - start);
+    // Stream the slice from disk — never hold a part (or the file) in memory.
+    await putObject(partKey(norm, i), fs.createReadStream(localPath, { start, end: start + len - 1 }), "application/octet-stream", len, timeoutMs);
+  }
   const manifest: Manifest = { parts, size, contentType };
   await putObject(manifestKey(norm), Buffer.from(JSON.stringify(manifest)), "application/json");
   await deleteObject(norm);
@@ -143,7 +141,7 @@ export async function storageExistsDurable(key: string): Promise<boolean> {
   if (!durableConfigured()) return false;
   const norm = normalizeKey(key);
   for (const k of [norm, manifestKey(norm)]) {
-    const res = await fetch(objectUrl(k), { method: "HEAD", headers: authHeaders() }).catch(() => null);
+    const res = await fetch(objectUrl(k), { method: "HEAD", headers: authHeaders(), signal: AbortSignal.timeout(60_000) }).catch(() => null);
     if (res?.ok) return true;
   }
   return false;
@@ -192,7 +190,7 @@ export async function ensureLocalFile(key: string): Promise<string | null> {
 export async function storageFetchDurable(key: string, range?: string): Promise<{ stream: Readable; contentType: string; status: number; headers: Record<string, string> } | null> {
   if (!durableConfigured()) return null;
   const norm = normalizeKey(key);
-  const res = await fetch(objectUrl(norm), { headers: authHeaders(range ? { Range: range } : {}) });
+  const res = await fetch(objectUrl(norm), { headers: authHeaders(range ? { Range: range } : {}), signal: AbortSignal.timeout(60_000) });
   if (res.ok && res.body) {
     const headers: Record<string, string> = {};
     for (const h of ["content-length", "content-range", "accept-ranges"]) {

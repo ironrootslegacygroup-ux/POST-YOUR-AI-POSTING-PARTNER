@@ -24,7 +24,7 @@ export async function gradeFor(meta: Meta, hook: string, script: string, caption
   const cached = copyScores.get(ck);
   if (cached !== undefined) copy = cached;
   else try {
-    const res = await invokeLLM({
+    const res = await invokeLLM({ model: "claude-haiku-4-5",
       messages: [
         { role: "system", content: "Rate short-form video copy for virality, 0-100 each. Be strict: generic or one-word text scores under 20; a specific, curiosity-driven hook scores 80+. Output ONLY JSON." },
         { role: "user", content: `Footage: "${String(meta.visual ?? "").slice(0, 300)}"\nHook: "${hook}"\nOn-screen script: "${script.slice(0, 500)}"\nCaption: "${caption.slice(0, 600)}"` },
@@ -45,7 +45,7 @@ export async function gradeFor(meta: Meta, hook: string, script: string, caption
 }
 
 export async function enhanceCopy(brand: Brand | null, meta: Meta, input: { hook: string; script: string; caption: string; hashtags: string }, issues: string[] = []) {
-  const res = await invokeLLM({
+  const res = await invokeLLM({ model: "claude-haiku-4-5",
     messages: [
       { role: "system", content: "You improve a creator's short-form video edit for virality while keeping their intent, facts and brand voice. Output ONLY JSON." },
       { role: "user", content: `Brand: ${JSON.stringify({ niche: brand?.niche, voice: brand?.brandVoice, businesses: brand?.businesses })}
@@ -67,7 +67,7 @@ ${issues.length ? `Fix these specific weaknesses: ${issues.map((x, i) => `${i + 
 export async function weakReasons(meta: Meta, breakdown: Record<string, number>, hook: string, script: string, caption: string): Promise<string[]> {
   const ec = (meta.editChoices ?? {}) as Record<string, unknown>;
   try {
-    const res = await invokeLLM({
+    const res = await invokeLLM({ model: "claude-haiku-4-5",
       messages: [
         { role: "system", content: "You are POST, a sharp short-form video coach. Give 2 or 3 SPECIFIC reasons this video may underperform, each max 16 words, referencing the actual hook/text/footage/pacing (e.g. 'Hook doesn't name the dish until 2s in'). No generic advice, no fixes, no scolding. Output ONLY JSON." },
         { role: "user", content: `Score breakdown (0-100 each): ${JSON.stringify(breakdown)}
@@ -98,7 +98,7 @@ export async function selfCheckCopy(brand: Brand | null, meta: Meta, copy: { hoo
   let best = { ...copy }, g = first;
   const fixes: string[] = [];
   let passes = 0;
-  while (g.score < 80 && g.score < g.ceiling && passes < 2) {
+  while (g.score < 80 && g.score < g.ceiling && passes < 1) {
     passes++;
     const reasons = await weakReasons(meta, g.breakdown, best.hook, best.lines.join("\n"), best.caption);
     const issues = [
