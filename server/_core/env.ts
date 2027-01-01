@@ -13,7 +13,9 @@ export const ENV = {
   aiSidecarUrl: process.env.AI_SIDECAR_URL ?? "http://127.0.0.1:8001",
   // Own AI provider keys. When set, POST calls the provider directly (no sidecar).
   anthropicApiKey: process.env.ANTHROPIC_API_KEY ?? "",
-  aiModel: process.env.AI_MODEL || "claude-sonnet-5-5",
+  // Deprecated model IDs (claude-3-5-haiku-20241022 404s in production logs)
+// are remapped, never sent: a stale Render AI_MODEL can't break edits.
+  aiModel: /claude-3|20241022/.test(process.env.AI_MODEL || "") ? "claude-haiku-4-5" : (process.env.AI_MODEL || "claude-sonnet-5-5"),
   openaiApiKey: process.env.OPENAI_API_KEY ?? "",
   // Emergent-managed Google Auth backend used to exchange a session_id for user info.
   emergentAuthUrl: process.env.EMERGENT_AUTH_URL ?? "https://demobackend.emergentagent.com",

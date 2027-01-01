@@ -46,7 +46,7 @@ async function callOnce(params: InvokeParams): Promise<InvokeResult> {
   const fmt = params.response_format ?? params.responseFormat;
   const schema = fmt?.type === "json_schema" ? fmt.json_schema.schema : (params.outputSchema ?? params.output_schema)?.schema;
   const body: Record<string, unknown> = {
-    model: params.model && params.model.startsWith("claude") ? params.model : ENV.aiModel,
+    model: params.model && params.model.startsWith("claude") && !/claude-3|20241022/.test(params.model) ? params.model : (/claude-3|20241022/.test(params.model ?? "") ? "claude-haiku-4-5" : ENV.aiModel),
     max_tokens: params.max_tokens ?? params.maxTokens ?? 2048,
     messages,
     ...(system ? { system } : {}),
@@ -59,7 +59,7 @@ async function callOnce(params: InvokeParams): Promise<InvokeResult> {
       method: "POST",
       headers: { "content-type": "application/json", "x-api-key": ENV.anthropicApiKey, "anthropic-version": "2023-06-01" },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(120_000),
+      signal: AbortSignal.timeout(60_000),
     });
     if (res.ok || ![429, 529, 503].includes(res.status)) break;
     await new Promise((r) => setTimeout(r, 3000));
