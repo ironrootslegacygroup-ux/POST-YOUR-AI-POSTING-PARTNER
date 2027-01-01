@@ -4,17 +4,17 @@ import { trpc } from "@/lib/trpc";
 import { toast } from "sonner";
 import { saveToPhone } from "@/lib/saveToPhone";
 
-type Outcome = { action: "posted" | "scheduled" | "saved_only" | "failed"; handle?: string; platform?: string; at?: number; reason?: string; error?: string; also?: Outcome[]; failures?: Failure[] };
+type Outcome = { action: "posted" | "scheduled" | "saved_only" | "failed"; handle?: string; platform?: string; at?: number; reason?: string; error?: string; maxHit?: boolean; warning?: string; slotReason?: string; also?: Outcome[]; failures?: Failure[] };
 
 function message(o: Outcome, saved: boolean): string {
-  const extra = (o.also ?? []).map((x) => x.action === "posted" ? ` Also posted to @${x.handle} (${platformName(x.platform ?? "")}).` : x.action === "scheduled" ? ` @${x.handle} (${platformName(x.platform ?? "")}) scheduled.` : "").join("");
+  const extra = (o.also ?? []).map((x) => x.action === "posted" ? ` Also posted to @${x.handle} (${platformName(x.platform ?? "")}).` : x.action === "scheduled" ? ` ${x.warning ?? `@${x.handle} (${platformName(x.platform ?? "")}) scheduled for ${new Date(x.at!).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })}.`}` : "").join("");
   return one(o, saved) + extra;
 }
 
 function one(o: Outcome, saved: boolean): string {
   const s = saved ? "Saved to your phone" : "Approved";
   if (o.action === "posted") return `${s} and posted to @${o.handle}.`;
-  if (o.action === "scheduled") return `${s}. @${o.handle} already has 2 posts today, so POST scheduled this for ${new Date(o.at!).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })}.`;
+  if (o.action === "scheduled") return o.warning ?? `${s}. You've hit your max of 2 posts today on ${platformName(o.platform ?? "")}, so POST scheduled this for ${new Date(o.at!).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}, your best upcoming slot.`;
   if (o.action === "saved_only") return o.reason === "plan" ? `${s}. Auto-posting comes with Starter and Pro.` : `${s}. Connect a social account and POST will post it for you next time.`;
   return `${s}, but ${o.platform ? platformName(o.platform) : "posting"} didn't go through: ${o.error}`;
 }
