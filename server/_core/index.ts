@@ -16,8 +16,7 @@ import { startLiveEdit } from "../routers/editor";
 import { createContext } from "./context";
 import { serveStatic, setupVite } from "./vite";
 import { sdk } from "./sdk";
-import { getScheduledPostByTaskUid, getVideoDraft, updateScheduledPost, updateVideoDraft } from "../db";
-import { notifyOwner } from "./notification";
+import { getScheduledPostByTaskUid } from "../db";
 import { isBlocked, recordEscalationStrike, logSecurityEvent, getClientIp } from "./security";
 import { ENV } from "./env";
 import { getStripe } from "../stripe";
@@ -194,7 +193,10 @@ async function startServer() {
   setLiveCompiler(startLiveEdit);
   setTimeout(() => { void resumeLiveOnBoot().catch((e) => console.error("[live] resume failed", e)); }, 5000);
 
-  // Scheduled Post Handler — must be before tRPC middleware
+  // Scheduled Post Handler — REAL publish through publishDraft (brand
+  // routing fail-closed). The old simulated path (invented sim_ IDs, draft
+  // marked posted without publishing) was removed Jan 1 2027; a scheduled
+  // post is only ever marked posted after the platform accepts it.
   app.post("/api/scheduled/post-video", async (req, res) => {
     try {
       const user = await sdk.authenticateRequest(req);
@@ -202,40 +204,15 @@ async function startServer() {
         return res.status(403).json({ error: "cron-only endpoint" });
       }
       const scheduledPost = await getScheduledPostByTaskUid(user.taskUid);
-      if (!scheduledPost) {
-        return res.json({ ok: true, skipped: "orphan" });
-      }
-      if (scheduledPost.status !== "pending") {
-        return res.json({ ok: true, skipped: "already-processed" });
-      }
-      await updateScheduledPost(scheduledPost.id, { status: "processing" });
-      const draft = await getVideoDraft(scheduledPost.draftId, scheduledPost.userId);
-      if (!draft) {
-        await updateScheduledPost(scheduledPost.id, { status: "failed", errorMessage: "Draft not found" });
-        return res.json({ ok: false, error: "Draft not found" });
-      }
-      // In production: call platform APIs here using stored OAuth tokens (zero-storage push)
-      const platformPostId = `sim_${Date.now()}_${scheduledPost.platform}`;
-      await updateScheduledPost(scheduledPost.id, {
-        status: "posted",
-        postedAt: new Date(),
-        platformPostId,
-      });
-      await updateVideoDraft(scheduledPost.draftId, scheduledPost.userId, { status: "posted" });
-      void notifyOwner({
-        title: "Scheduled Post Published",
-        content: `Draft "${draft.title}" was automatically posted to ${scheduledPost.platform}.`,
-      });
-      return res.json({ ok: true, platformPostId });
+      if (!scheduledPost) return res.json({ ok: true, skipped: "orphan" });
+      if (scheduledPost.status !== "pending") return res.json({ ok: true, skipped: "already-processed" });
+      const { publishScheduledById } = await import("../autopublish");
+      const result = await publishScheduledById(scheduledPost.id);
+      return res.json({ ok: result === "posted", result });
     } catch (error) {
       const err = error as Error;
       console.error("[Scheduled] post-video error:", err);
-      return res.status(500).json({
-        error: err.message,
-        stack: err.stack,
-        context: { url: req.url },
-        timestamp: new Date().toISOString(),
-      });
+      return res.status(500).json({ error: err.message, context: { url: req.url }, timestamp: new Date().toISOString() });
     }
   });
 
@@ -299,6 +276,14 @@ async function startServer() {
     // Same tick keeps temporary media in check (self-throttled to hourly).
     import("../storageSweep").then((m) => m.sweepStorage()).catch((e) => console.warn("[Cron] storage sweep failed:", e));
   });
+
+  // Due scheduled posts: check every 5 minutes while awake + once at boot.
+  // Render free tier spins down when idle, so a post due during sleep goes
+  // out on next wake (also triggered by /api/cron/post-due and opening the
+  // Scheduling page) — late, never faked.
+  const runDue = () => import("../autopublish").then((m) => m.publishDueScheduled()).catch((e) => console.warn("[Scheduler] due check failed:", e));
+  setTimeout(runDue, 20_000);
+  setInterval(runDue, 5 * 60_000);
 
   // Restart edits that a server restart interrupted (they'd otherwise sit in "generating" forever).
   // Resume edits cut off by a restart; the database may still be starting, so keep trying for ~5 min.
